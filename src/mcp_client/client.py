@@ -16,7 +16,7 @@ from src.mcp_client.oauth import get_access_token
 
 async def is_connected(server: str) -> bool:
     """True when the server can be called: it needs no login, or the user signed in."""
-    if auth_type(server) == "none":
+    if auth_type(server) == "none" or options(server).get("key_optional"):
         return True
     return await get_access_token(server) is not None
 
@@ -30,6 +30,8 @@ async def auth_headers(server: str) -> dict[str, str]:
     if auth_type(server) == "none":
         return {}
     token = await get_access_token(server)
+    if not token and options(server).get("key_optional"):
+        return {}  # the server answers without a key, at its public limits (Keenable)
     if not token:
         raise PermissionError(f"{server} is not connected. Visit /mcp/auth/{server} to sign in.")
     # A pasted key may carry quotes, spaces or its own "Bearer " (sent as "Bearer Bearer kw_...", MarketWatch says Invalid token)

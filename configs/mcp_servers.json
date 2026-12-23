@@ -1,16 +1,16 @@
 {
   "mcpServers": {
     "data-axle": {
-      "url": "https://devmcp.data-axle.com/mcp",
+      "url": "https://mcp.data-axle.com/mcp",
       "daxagent": {
         "display_name": "Data Axle",
         "description": "Business intelligence — 90M+ business and 250M+ consumer profiles, search and enrichment",
         "icon": "/data-axle-mark.svg",
         "logo": "/daxagent-wordmark.svg",
         "oauth": {
-          "authorize_url": "https://dev-caldera-server.auth.us-east-2.amazoncognito.com/oauth2/authorize",
-          "token_url": "https://dev-caldera-server.auth.us-east-2.amazoncognito.com/oauth2/token",
-          "register_url": "https://devmcp.data-axle.com/register"
+          "authorize_url": "https://invoke.salesgenie.com/oauth-authorize/",
+          "token_url": "https://caldera-server.apps-prod.data-axle.com/oauth/token",
+          "register_url": "https://mcp.data-axle.com/register"
         },
         "system_prompt_append": "\n\n## Data Axle credit rules\n- salesgenie_business_enrichment and salesgenie_consumer_enrichment cost 2 credits per record with an email, 1 per record matched without one, none when not matched. Pass every record in ONE call (up to 100).\n- Before enriching, ask exactly: \"Enriching [number] records will consume up to [number x 2] credits, do you want to proceed?\" and call salesgenie_fetch_available_credits with required_credits = number x 2.\n- Do NOT call an enrichment tool in the same turn as that question. Wait for explicit confirmation.\n- salesgenie_business_search and salesgenie_consumer_search are free; use them without asking. Each returns up to 10 sample records and the full match count.\n",
         "persona_prompt_append": "\n\n## Data Axle credits\n- salesgenie_business_search and salesgenie_consumer_search cost no credits; use them without asking. Each returns up to 10 records with the contact and phone Data Axle holds, but no email.\n- salesgenie_business_enrichment and salesgenie_consumer_enrichment add the email: 2 credits per record with one, 1 per record matched without. Before enriching, call request_spend_approval once with the tool and the record count: the user sees one card with the cost and balance, and one approval covers the whole batch. Never ask for credit approval in plain text.\n- salesgenie_fetch_available_credits costs nothing; call it whenever the user asks about credits.\n",
@@ -49,7 +49,8 @@
         "description": "The user's own memories: what they said, wrote and recorded (notes, voice transcripts, meeting summaries), their profile, and facts agents learned about them",
         "auth": "bearer",
         "personas": [
-          "user_context"
+          "user_context",
+          "company_researcher"
         ],
         "specialist": false,
         "modes": [
@@ -92,6 +93,27 @@
           "task"
         ],
         "planner_note": "Reached through the persona web_surfer, never called directly in a plan step. DAX starts it on 127.0.0.1:8326 when the obscura binary is installed (OBSCURA_BIN, default ~/.daxagent/bin/obscura).\n"
+      }
+    },
+    "keenable": {
+      "url": "https://api.keenable.ai/mcp",
+      "daxagent": {
+        "display_name": "Keenable web search",
+        "description": "Web search built for agents: fresh results with their URLs, narrowed by site and publish date, and any page as clean markdown. Works without a key at public limits; a key (KEENABLE_API_KEY, or pasted in Settings) raises them.",
+        "icon": "https://api.keenable.ai/favicon.svg",
+        "auth": "api_key",
+        "header": "X-API-Key",
+        "token_env": "KEENABLE_API_KEY",
+        "key_optional": true,
+        "personas": [
+          "web_surfer",
+          "company_researcher"
+        ],
+        "specialist": false,
+        "modes": [
+          "task"
+        ],
+        "planner_note": "Reached through the persona web_surfer, never called directly in a plan step. It is the Web Surfer's search: search_web_pages finds pages, fetch_page_content reads them as markdown.\n"
       }
     }
   }

@@ -1,6 +1,6 @@
 """File and web tools for the OpenAI persona runner.
 
-The Claude Agent SDK ships Read/Write/Edit/Glob/Grep/WebFetch as CLI
+The Claude Agent SDK ships Read/Write/Edit/Glob/Grep/WebFetch/WebSearch as CLI
 built-ins; this module gives the OpenAI runner the same tools, with the same
 names, so persona prompts work unchanged. Access is limited to the chat's
 directories and the DAXAGENT data folder.
@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from src.agent_runtime.tools import websearch
 from src.agent_runtime.tools.context import ToolContext
 from src.configs.settings import settings
 
@@ -295,4 +296,20 @@ def build(ctx: ToolContext):
             body = body[:MAX_FETCH_CHARS] + "\n... truncated"
         return _text(f"HTTP {r.status_code} {url}\n\n{body.strip()}")
 
-    return [read_file, write_file, edit_file, multi_edit, glob_files, grep_files, web_fetch]
+    @tool(
+        "WebSearch",
+        "Search the web with Anthropic's web search and get back what the pages say, with the URL of every source. "
+        "Give one focused question; allowed_domains or blocked_domains (never both) narrow the sites.",
+        {"type": "object", "properties": {
+            "query": {"type": "string"},
+            "allowed_domains": {"type": "array", "items": {"type": "string"}},
+            "blocked_domains": {"type": "array", "items": {"type": "string"}},
+        }, "required": ["query"]},
+    )
+    async def web_search(args: dict) -> dict:
+        try:
+            return _text(await websearch.search(str(args.get("query") or ""), args.get("allowed_domains"), args.get("blocked_domains")))
+        except websearch.SearchError as e:
+            return _error(str(e))
+
+    return [read_file, write_file, edit_file, multi_edit, glob_files, grep_files, web_fetch, web_search]

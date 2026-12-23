@@ -31,6 +31,7 @@ from src.agent_runtime.prompts import (
     ML_ENGINEER_DESCRIPTION,
     PYTHON_DEVELOPER_DESCRIPTION,
     WEB_SURFER_DESCRIPTION,
+    COMPANY_RESEARCHER_DESCRIPTION,
     OUTREACH_DESCRIPTION,
     SIGNAL_PLAY_DESCRIPTION,
     MEETING_PREP_DESCRIPTION,
@@ -841,7 +842,7 @@ class Omni:
         cm = self.capability_manager
         if not await prefs.agent_enabled(cm.user_id, name):
             return f"{name} is switched off in Settings > Agents, so it did not run. Finish without it, or ask the user to switch it on."
-        if name == "user_context" and await chat_agenda(cm.chat_id):  # the planner is told (AGENDA_NOTE); this is the rule
+        if name in ("user_context", "company_researcher") and await chat_agenda(cm.chat_id):  # the planner is told (AGENDA_NOTE); this is the rule
             return ("user_context step dropped: this task serves an outside goal, so the user's saved memory is not used. "
                     "Take the product, seller and sender from the task; say in the summary what it did not give.")
         persona = None
@@ -989,6 +990,7 @@ class Omni:
         "ml_engineer": ML_ENGINEER_DESCRIPTION,
             "python_developer": PYTHON_DEVELOPER_DESCRIPTION,
             "web_surfer": WEB_SURFER_DESCRIPTION,
+            "company_researcher": COMPANY_RESEARCHER_DESCRIPTION,
             "lead_finder": LEAD_FINDER_DESCRIPTION,
             "buyer_finder": BUYER_FINDER_DESCRIPTION,
             "contact_enricher": CONTACT_ENRICHER_DESCRIPTION,

@@ -79,6 +79,11 @@ CARDS: dict[str, dict[str, str]] = {
         "call_when": "The request depends on the user's history or preferences ('based on my notes', 'what did I decide', 'like last time', 'my usual customers'), or asks to remember or forget something. It goes first, and its summary is passed to the next task.",
         "not_when": "Everything needed is in the request or the chat.",
     },
+    "company_researcher": {
+        "does": "Learns about the user's own company from the web (offer, customers, positioning, pricing, competitors, news), shows it with sources, and saves what the user confirms to their memory for every agent to use.",
+        "call_when": "The user asks to learn, research, remember or refresh their own company or product ('learn about my company', 'here is our website'). It goes before the tasks that need what it finds.",
+        "not_when": "The company is someone else's (a prospect, competitor or account), or the user only asks what memory already says.",
+    },
     "lead_finder": {
         "does": "Finds companies in Data Axle by industry (SIC code), geography (city, state, zip, radius), employee count and revenue. Saves a lead_list of masked previews and maps or charts it. Never spends credits. Data Axle has no intent, technographic or funding data. It finds companies only: the people at them are a separate buyer_finder task.",
         "call_when": "The request needs companies: businesses, prospects, leads, accounts, a target list or a market size ('find N <kind of business> in <place>').",
@@ -174,6 +179,12 @@ ABILITIES: dict[str, list[str]] = {
         "graph tools (when the memory server lists them): the people, companies and decisions linked to a memory.",
         "remember / forget: stores the exact text the user asked to remember, or removes a memory (removing asks the user first).",
     ],
+    "company_researcher": [
+        "Keenable and WebSearch: find and read the pages about the user's company.",
+        "ask_user: shows the profile and saves only what the user confirms.",
+        "add_memory (the user's brain, when connected) and remember (saved memory): keep the profile.",
+        "save_artifact kind analysis: the full profile with a URL per fact; returns the artifact id.",
+    ],
     "web_surfer": [
         "browser_navigate, then browser_snapshot / browser_markdown / browser_links / browser_extract: opens a URL and reads the rendered page.",
         "browser_click / browser_fill / browser_type / browser_select_option / browser_scroll: acts on the page by the references a snapshot returns.",
@@ -268,7 +279,7 @@ NAMES = {"email_sender": "Email sender", "manual_verification": "User verificati
 # Agents that exist only once the user has signed in to their MCP server (Settings, Connections): until then no step
 # sees them; after, they and their server's functions reach the planner on the next task.
 NEEDS_MCP = {"ml_engineer": "newton", "campaign_strategizer": "marketwatch", "web_surfer": "obscura"}
-ORDER = list(CARDS)[:12]  # the pipeline, user_context to signal_play; email_sender and manual_verification have no place in it
+ORDER = list(CARDS)[:13]  # the pipeline, user_context to signal_play; email_sender and manual_verification have no place in it
 
 HEADER = """## Agents you can assign
 These cards, and the connected-app specialists listed after them, are the only agents that can be given tasks. For each part of the request, use the agent whose "Call when" matches it, and never one whose "Not when" matches. When an agent "Needs" something the chat does not have yet, plan the agent that produces it first. Use the fewest agents that cover the request, one task each, always in this order: $order. An agent of the user's own goes where its card says, otherwise right after the agents whose output it needs. When the user attached a file, the agent whose card names that kind of file and matches the request takes it; if several match, the user's own agent comes first."""
@@ -466,7 +477,7 @@ async def user_cards(user_id: str, chat_id: str = "") -> list[dict]:
 
     cards = card_list(await prefs.get(user_id, "custom_agents"), await prefs.get(user_id, "agents"))
     if chat_id and await chat_agenda(chat_id):
-        cards = [c for c in cards if c["name"] != "user_context"]
+        cards = [c for c in cards if c["name"] not in ("user_context", "company_researcher")]
     for c in cards:
         if server := NEEDS_MCP.get(c["name"]):
             c["needs_mcp"] = {"server": options(server).get("display_name", server),

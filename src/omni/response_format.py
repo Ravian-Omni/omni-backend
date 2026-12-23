@@ -85,6 +85,7 @@ class Capability(str, Enum):
     ML_ENGINEER = "ml_engineer"  # Data Analyst: reads and analyses the user's files
     PYTHON_DEVELOPER = "python_developer"
     WEB_SURFER = "web_surfer"
+    COMPANY_RESEARCHER = "company_researcher"
     SIGNAL_PLAY = "signal_play"
     MEETING_PREP = "meeting_prep"
     RECOVERY_NOTE = "recovery_note"
@@ -300,6 +301,7 @@ class Capability(str, Enum):
     ML_ENGINEER = "ml_engineer"  # Data Analyst: reads and analyses the user's files
     PYTHON_DEVELOPER = "python_developer"
     WEB_SURFER = "web_surfer"
+    COMPANY_RESEARCHER = "company_researcher"
     SIGNAL_PLAY = "signal_play"
     MEETING_PREP = "meeting_prep"
     RECOVERY_NOTE = "recovery_note"

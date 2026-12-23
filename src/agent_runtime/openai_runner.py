@@ -150,7 +150,7 @@ class OpenAIRunner:
         remote = sorted({d.full_name.split("__")[1] for d in self.tools.values() if d.full_name.startswith("mcp__") and not d.full_name.startswith("mcp__daxagent__")})
         extra = (
             "\n\n## Tool naming\n"
-            "- Files: Read, Write, Edit, MultiEdit, Glob, Grep, WebFetch work on the working directory and the shared-files folder.\n"
+            "- Files: Read, Write, Edit, MultiEdit, Glob, Grep work on the working directory and the shared-files folder; WebFetch and WebSearch reach the web.\n"
         )
         if remote:
             extra += "- Connected app tools are named <server>__<tool>, e.g. " + ", ".join(f"{r}__<tool>" for r in remote) + ".\n"

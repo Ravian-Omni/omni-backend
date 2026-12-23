@@ -88,7 +88,7 @@ class Settings:
         # Agent runtime (personas): "openai" runs them on the chat-completions model from
         # configs/llm_model_mapping.json (gpt-5.6-luna); "anthropic" runs them on the Claude Agent SDK.
         self.AGENT_PROVIDER = (os.getenv("DAXAGENT_AGENT_PROVIDER") or "anthropic").strip().lower()
-        self.AGENT_MODEL = os.getenv("DAXAGENT_AGENT_MODEL") or ("claude-haiku-4-5-20251001" if self.AGENT_PROVIDER == "anthropic" else None)
+        self.AGENT_MODEL = os.getenv("DAXAGENT_AGENT_MODEL") or (os.getenv("ANTHROPIC_MODEL") or "claude-haiku-4-5-20251001" if self.AGENT_PROVIDER == "anthropic" else None)
         self.CHAT_ENGINE = (os.getenv("DAXAGENT_CHAT_ENGINE") or "sdk").strip().lower()  # sdk | autogen
         self.AGENT_MAX_OUTPUT_TOKENS = int(os.getenv("DAXAGENT_AGENT_MAX_OUTPUT_TOKENS", "0") or 0)  # 0 = runner default
         self.AGENT_MAX_TURNS = int(os.getenv("DAXAGENT_AGENT_MAX_TURNS", "0") or 0)  # 0 = persona default
@@ -98,6 +98,7 @@ class Settings:
         # LLM Provider API Keys
         self.OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
         self.ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+        self.WEBSEARCH_MODEL = os.getenv("DAXAGENT_WEBSEARCH_MODEL") or os.getenv("ANTHROPIC_MODEL") or "claude-opus-5-5"  # runs the WebSearch tool of OpenAI-run agents
         self.TOGETHER_API_KEY = os.getenv("TOGETHER_API_KEY")
         self.TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
         self.BRAVE_API_KEY = os.getenv("BRAVE_API_KEY")

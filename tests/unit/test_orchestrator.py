@@ -75,7 +75,7 @@ def test_the_planner_reads_every_agent_with_its_abilities_as_json():
     text = orchestrator.with_cards(orchestrator.PLANNER_CORE.replace("$today_date", "today").replace("$order", "x"),
                                    orchestrator.capabilities(cards, [gmail]))
     caps = json.loads(text)["planner_agent_config"]["available_capabilities"]  # the user's layout stays valid JSON
-    assert list(caps)[:3] == ["User's Context", "Lead Finder", "Buyer Finder"] and "Outreach" not in caps
+    assert list(caps)[:3] == ["User's Context", "Company Researcher", "Lead Finder"] and "Outreach" not in caps
     assert caps["Lead Finder"]["assign_as"] == "lead_finder" and caps["Buyer Finder"]["needs"]
     assert caps["Lead Finder"]["abilities"] == orchestrator.ABILITIES["lead_finder"]  # no server listed: the hand-written ones
     assert caps["Brand Reviewer"]["reads_files"] == ["PDF", "images"] and caps["Brand Reviewer"]["works_in"] == ["notion"]

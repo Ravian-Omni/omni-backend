@@ -157,6 +157,17 @@ _register(Persona(
 ))
 
 _register(Persona(
+    name="company_researcher",
+    display_name="Company Researcher",
+    tagline="Learns your company from the web and keeps it in your memory",
+    description=prompts.COMPANY_RESEARCHER_DESCRIPTION,
+    system_prompt=prompts.COMPANY_RESEARCHER,
+    builtin_tools=["Read", "WebSearch", "WebFetch"],
+    daxagent_tools=[*COMMON_TOOLS],
+    remote_mcp=True,  # Keenable and the user's brain (their server configs name it)
+))
+
+_register(Persona(
     name="campaign_strategizer",
     display_name="Campaign Strategizer",
     tagline="The campaign's winning angle, from market intelligence on your competitors",
