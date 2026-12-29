@@ -4,6 +4,7 @@ import asyncio
 import json
 
 import pytest
+from openai.lib._pydantic import to_strict_json_schema
 from pydantic import ValidationError
 
 from src.agent_runtime import prefs
@@ -11,6 +12,7 @@ from src.agent_runtime.personas import PERSONAS, PROMPT_FIELDS, fill, readable
 from src.agent_runtime.prefs import SCHEMAS
 from src.database import connection
 from src.omni import orchestrator, prompts
+from src.omni.response_format import PlannerResponse, QuestionClassification, Task
 
 OWN = {"display_name": "Brand Reviewer", "prompt": "Check ads against {brand} rules.", "routing": "Call to review ad creatives before a campaign.",
        "file_types": ["pdf", "image"], "mcp_servers": ["notion"]}
@@ -25,8 +27,8 @@ def temp_db(tmp_path, monkeypatch):
     asyncio.run(connection.close_db())
 
 
-def test_router_and_clarifier_read_the_same_cards():
-    assert prompts.agent_router.count(orchestrator.AGENTS_SLOT) == 1 and prompts.clarifier.count(orchestrator.AGENTS_SLOT) == 1
+def test_the_clarifier_prompt_has_one_place_for_the_cards():
+    assert prompts.clarifier.count(orchestrator.AGENTS_SLOT) == 1
 
 
 def test_cards_follow_the_pipeline_and_take_the_users_lines():
@@ -160,9 +162,46 @@ def test_core_agents_take_the_users_notes(temp_db):
         return default, mine, found, gone, steps, lead
 
     default, mine, found, gone, steps, lead = asyncio.run(scenario())
-    assert steps["judge"] == orchestrator.with_note(prompts.judge_question, "Classify.") and steps["router"] == prompts.agent_router
+    assert steps["judge"] == orchestrator.with_note(prompts.judge_question, "Classify.") and steps["router"] == orchestrator.ROUTER_RULE
     assert steps["judge"].startswith(prompts.judge_question) and steps["judge"].count("Classify.") == 1  # a note adds, never replaces
     assert lead == "Find {today} leads."
     assert "today's date is --> " in default and "$today_date" not in default
     assert mine.startswith(default) and "Plan briefly. Today is " in mine and "$today_date" not in mine
     assert found.display_name == "Brand Reviewer" and gone is None  # another user's agent is not theirs
+
+
+def test_the_planner_is_told_what_code_no_longer_repairs():
+    config = json.loads(orchestrator.PLANNER_CORE.replace(orchestrator.AGENTS_SLOT, "{}"))["planner_agent_config"]
+    guidelines = config["planning_guidelines"]
+    assert "nothing else from the chat reaches it" in guidelines["hand_off"] and "lead_list-ab12cd34" in guidelines["hand_off"]
+    assert "The first task is always false." in guidelines["parallel"]
+    assert 'overall_status is "completed" only when no task is pending' in guidelines["statuses"]
+    assert "do not send the same task again" in guidelines["blocked_on_user"] and "manual_verification" in guidelines["blocked_on_user"]
+    assert all(f'"{said} by the user"' in guidelines["answers_mid_run"] for said in ("skipped", "stopped"))
+    assert "'USER UPDATE'" in guidelines["plan_updates"] and "CONTINUE WITH THE NEXT ONE" in guidelines["task_completion"]
+    assert {"consciousness", "order", "plan_changes"} <= set(guidelines) and config["system_prompt"]["role"] == "Planner Agent"
+    assert all(slot in orchestrator.PLANNER_CORE for slot in ("$today_date", "$order", orchestrator.AGENTS_SLOT))
+    assert "only the user can give" in orchestrator.CARDS["manual_verification"]["call_when"]  # the card allows what the rule asks for
+
+
+def test_the_stages_that_are_code_show_their_rule():
+    (_, aligner_does, aligner), (_, router_does, router) = orchestrator.STAGES["aligner"], orchestrator.STAGES["router"]
+    assert "not by a model" in aligner_does and "not by a model" in router_does
+    assert (aligner, router) == (orchestrator.ALIGNER_RULE, orchestrator.ROUTER_RULE)
+    assert "first pending task" in aligner and "after 12 agent runs" in aligner and "ran 3 times" in aligner
+    assert "word for word" in router and "ids of what earlier steps saved" in router
+    assert all(text.endswith("A note on this card has no effect: put it on the Planner card.") for text in (aligner, router))
+
+
+def test_a_task_says_whether_it_runs_alongside():
+    task = {"task_id": 1, "task": "Find dentists", "capability": "lead_finder", "status": "pending", "details": "", "estimated_time": "1 minute"}
+    with pytest.raises(ValidationError, match="parallel"):
+        Task(**task)
+    assert Task(**task, parallel=False).parallel is False
+
+
+def test_the_planner_and_judge_schemas_are_strict():
+    plan, judge = to_strict_json_schema(PlannerResponse), to_strict_json_schema(QuestionClassification)
+    step = plan["$defs"]["Task"]
+    assert set(step["required"]) == set(step["properties"]) == set(Task.model_fields) and "default" not in step["properties"]["parallel"]
+    assert set(judge["required"]) == set(judge["properties"]) and "user_details" not in judge["properties"]

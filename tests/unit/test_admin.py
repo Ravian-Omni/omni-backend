@@ -7,7 +7,7 @@ from datetime import date
 
 import pytest
 
-from src import auth
+from src import auth, database
 from src.database import admin_rows, connection, get_chat_repository, save_account, save_feedback, update_chat_history
 from src.routers import admin
 
@@ -89,6 +89,7 @@ def test_only_admins_get_in(monkeypatch):
 def temp_db(tmp_path, monkeypatch):
     monkeypatch.setattr(connection.settings, "ROOT_DIR", str(tmp_path))
     monkeypatch.setattr(connection, "_db", None)
+    monkeypatch.setattr(database, "_chat_repository", None)  # a repository an earlier test opened points at its database
     asyncio.run(connection.init_db())
     yield
     asyncio.run(connection.close_db())

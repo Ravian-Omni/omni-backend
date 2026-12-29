@@ -1,7 +1,7 @@
 """How a task runs and every prompt it reads (Settings > Orchestrator).
 
-Every agent has one card: what it does, when to call it, when not to and what it needs first. The planner, the
-router and the clarifier read the same cards, so they never disagree about who does what; the planner also reads
+Every agent has one card: what it does, when to call it, when not to and what it needs first. The planner and the
+clarifier read the same cards, so they never disagree about who does what; the planner also reads
 each agent's abilities (its functions) and gets them all as JSON. The user can attach a note to a core agent's
 prompt (prefs ``orchestrator``.notes), rewrite any line of a card and any agent's own prompt (prefs
 ``agents``[name].card and .prompt), and add agents of their own (prefs ``custom_agents``). WORKFLOW is the happy
@@ -17,9 +17,9 @@ from loguru import logger
 from src.agent_runtime import prefs
 from src.agent_runtime.personas import PERSONAS, Persona, custom
 from src.configs.datetime_utils import dt
-from src.omni import prompts
+from src.omni import loop, prompts
 
-AGENTS_SLOT = "<<AGENT_CARDS>>"  # where the cards go in the router and clarifier prompts
+AGENTS_SLOT = "<<AGENT_CARDS>>"  # where the cards go in the clarifier prompt
 
 # The planner's prompt (the user's JSON layout): <<AGENT_CARDS>> becomes every agent with its card, its MCP servers and
 # their functions as abilities.
@@ -56,13 +56,18 @@ PLANNER_CORE = """{
       "depth_understanding": "Put dates in a task when the request depends on them.",
       "visuals": "Charts, maps and other visuals are made by the capability that owns the data. Never plan a separate task to show, chart or map results.",
       "plan_changes": "When the user answers a plan you proposed with a change instead of approving it ('outreach?', 'add outreach', 'skip the strategy', 'only 10 leads'), that change is an explicit ask. Answer with the WHOLE plan again: every task from before, changed as asked, plus each capability the change adds and every capability that one needs first (its needs), all pending and in the order above. Never answer with only the new or changed tasks, and never make a task conditional on the ask the user just made.",
-      "plan_updates": "When a capability reports back, mark its task done and update the plan from what it reported. A result may end with 'USER UPDATE': the user changed the request while that step ran, and the capability already applied it. The update supersedes the original request: rewrite the affected tasks to match it, mark them done when the result already satisfies it, and never re-run the original version.",
-      "task_completion": "WHEN A CAPABILITY HAS FINISHED ITS TASK, MARK THAT TASK DONE AND CONTINUE WITH THE NEXT ONE."
+      "hand_off": "Each capability receives only its own task and details, word for word, with the ids of what earlier steps saved; nothing else from the chat reaches it. So when an earlier result produced something a later task needs (an artifact id such as lead_list-ab12cd34, a file path, a count, a name), write it into that pending task when you update the plan.",
+      "parallel": "Every task has a parallel field. Set it true only when the task can run at the same time as the task just before it because it needs nothing that task, or one already running with it, produces; otherwise false. The first task is always false.",
+      "statuses": "Every task is pending, completed or failed, and overall_status is \\"completed\\" only when no task is pending. A task whose capability reported that it could not do the work is failed, with the reason in details, unless blocked_on_user keeps it pending; it is never left pending to run again unchanged unless the user asks to try it once more.",
+      "plan_updates": "When a capability reports back, mark its task completed or failed and update the plan from what it reported. A result may end with 'USER UPDATE': the user changed the request while that step ran, and the capability already applied it. The update supersedes the original request: rewrite the affected tasks to match it, mark them completed when the result already satisfies it, and never re-run the original version.",
+      "blocked_on_user": "When a capability reports that it cannot go on without something only the user can give (a connection, a missing input, a decision), do not send the same task again. Either rewrite the task so it can succeed with what is known, or put one manual_verification task before it that asks the user exactly that, or mark it failed and say why. This is the one case where you add a manual_verification task for something missing: it follows what a capability reported, so it is not collecting inputs up front.",
+      "answers_mid_run": "When the user answers a question or a limit card while the plan is running, update the plan before anything else runs: the manual_verification task that asked, if there is one, is completed; a task the user chose to skip is failed with details \\"skipped by the user\\"; when the user chose to stop, every remaining task is failed with details \\"stopped by the user\\" and overall_status is \\"completed\\"; when the user chose to try a task once more, it stays pending.",
+      "task_completion": "WHEN A CAPABILITY HAS FINISHED ITS TASK, MARK THAT TASK COMPLETED AND CONTINUE WITH THE NEXT ONE."
     },
     "critical_instructions": {
       "primary_rule": "JUST PERFORM THE TASK THE USER HAS ASKED FOR. Do not add steps to be helpful: no sending when they asked for writing, no enrichment when previews are enough.",
       "abilities": "Abilities are the functions a capability calls itself while it does its one task. Plan capabilities, never abilities: give each capability at most one task, and that task covers every ability of it the request needs.",
-      "verification": "User verification already happened before you; the answers are in the chat. Never create a manual_verification task just to collect inputs: the first task is always real work. The capabilities ask the user themselves while they run (list review, credit approval, send approval), so do not add manual_verification tasks for those reviews.",
+      "verification": "User verification already happened before you; the answers are in the chat. Never create a manual_verification task just to collect inputs: the first task of a new plan is always real work. The capabilities ask the user themselves while they run (list review, credit approval, send approval), so do not add manual_verification tasks for those reviews.",
       "emails_to_lists": "Emails to the contacts of a list or campaign, drafts included, are always campaign_builder, then outreach; never a connected-app specialist.",
       "sender": "Anything written in the user's name (an email, a draft, a message, a post) is signed with the user's real name, title and company, from the saved memory or the chat. When they are not there and a memory capability is listed (user_context, or a connected memory app), plan it first to fetch the user's profile (name, title, company, signature) along with anything else asked, such as their writing style. The writing task says to sign with what it returns, or, if it is still unknown, to ask the user for it. Never plan placeholders such as [Your Name] or [Company] for the sender.",
       "limits": "Do not plan steps no capability can do (intent data, booking a meeting without Google Calendar). Say so in overall_strategy and plan the nearest achievable outcome.",
@@ -166,7 +171,7 @@ CARDS: dict[str, dict[str, str]] = {
     },
     "manual_verification": {
         "does": "Shows the user a short form when a decision depends on results that agents already produced.",
-        "call_when": "Only for a decision that depends on results and the request left open, such as how many leads to enrich once a list exists.",
+        "call_when": "Only for a decision that depends on results and the request left open, such as how many leads to enrich once a list exists, or for what an agent reported it cannot go on without and only the user can give.",
         "not_when": "Collecting inputs before work starts (already done), or approving credits, lists or sends (the agents ask themselves).",
     },
 }
@@ -500,6 +505,16 @@ async def custom_persona(user_id: str, name: str) -> Persona | None:
     return custom(agent) if agent else None
 
 
+# The two stages that are code (src.omni.loop): what their Settings cards show in place of a prompt.
+ALIGNER_RULE = f"""The first pending task of the plan runs next, together with the pending tasks right after it that are marked parallel.
+A manual_verification task goes to the Verifier, which asks you in a form.
+When no task is pending, the run is wrapped up.
+Limits: after {loop.MAX_AGENT_RUNS} agent runs you are asked whether to continue. A task that ran {loop.MAX_STEP_TRIES} times and is still pending is put to you: try once more, skip this step or stop the task; after your answer it runs once more at most, and not at all if you skipped it. A task given to an agent that does not exist goes back to the planner once, with a note.
+When you answer a form or a question in the middle of a run, the planner updates the plan before anything else runs.
+A note on this card has no effect: put it on the Planner card."""
+ROUTER_RULE = """The agent is given the planner's task and details word for word, plus the ids of what earlier steps saved.
+A note on this card has no effect: put it on the Planner card."""
+
 # The core agents every task runs through: key -> (name in Settings, what it does, DAXAGENT's prompt). The user sees
 # the prompt and can only attach a note to it.
 STAGES: dict[str, tuple[str, str, str]] = {
@@ -507,8 +522,8 @@ STAGES: dict[str, tuple[str, str, str]] = {
     "conversation": ("Conversation", "Answers small talk without starting a task.", prompts.conversation),
     "clarifier": ("Clarifier", "Asks for what a task is missing, as a short form.", prompts.clarifier),
     "planner": ("Planner", "Picks the agents for a task and their order.", PLANNER_CORE),
-    "aligner": ("Aligner", "After each step, decides who acts next.", prompts.agent_aligner),
-    "router": ("Router", "Hands the next tasks to the agents, together when they can run at once.", prompts.agent_router),
+    "aligner": ("Aligner", "Decides who acts next after each step, by rule, not by a model.", ALIGNER_RULE),
+    "router": ("Router", "Hands the next tasks to the agents, by rule, not by a model.", ROUTER_RULE),
     "verification": ("Verifier", "Asks you to decide before credits are spent or email is sent.", prompts.manual_verification),
     "wrap_up": ("Wrap-up", "Writes the summary when the task is done.", prompts.process_completion),
 }

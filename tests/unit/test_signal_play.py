@@ -10,7 +10,7 @@ import pytest
 from src.agent_runtime.personas import get_persona
 from src.managers.connection import WebSocketManager
 from src.mcp_client.config import personas_for
-from src.omni import orchestrator, response_format, signal_play
+from src.omni import orchestrator, signal_play
 from src.omni.manager import Omni, OmniGroupChatManager
 from src.services.task_status import status_of
 
@@ -68,7 +68,6 @@ def test_the_planner_has_one_agent_for_it_and_it_is_a_valid_capability():
     text = orchestrator.render(orchestrator.card_list([], {}))
     assert "### signal_play (Signal Play)" in text and "starts with SIGNAL PLAY:" in text
     assert "signal_play" in orchestrator.ORDER
-    assert response_format.TaskCapabilityMapping(task="Turn the signal into a campaign", capability="signal_play").capability == "signal_play"
     assert "signal_play" in personas_for("data-axle")  # it reaches Data Axle to find the company and the buyer
 
 

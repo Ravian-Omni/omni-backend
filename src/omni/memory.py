@@ -3,6 +3,8 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
+from loguru import logger
+
 from src.configs.datetime_utils import dt
 
 
@@ -24,6 +26,37 @@ def compact(messages: list[dict[str, Any]], ledger: str = "") -> list[dict[str, 
             for m in past if m.get("name") in (COMPLETION, REQUEST)]
     files = [{"role": "user", "name": LEDGER, "content": ledger}] if ledger else []
     return kept + files + current
+
+
+def restore(manager, messages: list[dict[str, Any]]) -> None:
+    """Give the group chat and every agent all of a chat's stored messages. autogen's resume leaves the last one out, for the
+    caller to restart the chat with; the callers here start with a new request, so it is handed a throwaway one to leave out."""
+    manager.resume(messages=[*messages, {"role": "user", "name": LEDGER, "content": ""}])
+
+
+async def ledger(chat_id: str) -> str:
+    """The chat's saved files, newest first, for the agents: id, kind, title and rows, read from the database."""
+    from src.database import list_artifacts
+
+    files = await list_artifacts(chat_id)
+    return ("Files saved in this chat (id, kind, title, rows), newest first; read one with read_artifact:\n"
+            + "\n".join(f"- {a['id']} ({a['kind']}) {a['title']}, {a['row_count']} rows" for a in files)) if files else ""
+
+
+async def restore_stored(omni, chat_id: str) -> None:
+    """A task starts from the chat as stored: an instance's own copy is stale when another one ran the last task. A chat that
+    cannot be read leaves that copy in place, and the run goes on."""
+    from src.database import get_chat_repository
+
+    try:
+        history = await (await get_chat_repository()).get_chat(omni.user_id, chat_id, "omni")
+        if not (messages := (history or {}).get("messages")):
+            return
+        messages = compact(messages, await ledger(chat_id))  # finished runs as their results, not their whole transcripts
+    except Exception as e:
+        logger.warning(f"Chat {chat_id} was not reread before its task: {e}")
+        return
+    restore(omni.manager, messages)
 
 
 class ChatType(Enum):

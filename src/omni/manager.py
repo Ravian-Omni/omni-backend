@@ -1,8 +1,6 @@
-import ast
 import asyncio
 import json
 import os
-import re
 import uuid
 from collections import defaultdict
 from string import Template
@@ -19,7 +17,7 @@ from src.configs.llm_configs_manager import LLMConfigManager
 from src.configs.settings import CapabilityType, settings
 from src.configs.system_ai_config import GroupchatConfigurationManager
 from src.dependencies import get_websocket_manager
-from src.omni import orchestrator, prompts, signal_play
+from src.omni import context, loop, orchestrator, prompts, signal_play
 from src.agent_runtime import PERSONAS, prefs, run_persona, specialists
 from src.agent_runtime.prompts import (
     BUYER_FINDER_DESCRIPTION,
@@ -43,10 +41,9 @@ from src.omni.capabilities_descriptions import (
 )
 from src.utilities.custom_manager import ChatContext, create_capability_chat
 from src.omni.capability_manager import CapabilityConfig, CapabilityManager
-from src.omni.memory import COMPLETION, LEDGER, OmniMemory
+from src.omni.loop import EMPTY_PLAN_NOTE, MAX_SAME_PLAN_ANSWERS, SKIPPED  # noqa: F401 - other modules import them from here
+from src.omni.memory import LEDGER, OmniMemory
 from src.omni.response_format import (
-    AgentSelectionResponse,
-    CapabilityRoutingResponse,
     ClarifierResponse,
     PlannerResponse,
     QuestionClassification,
@@ -356,12 +353,6 @@ class CustomUserProxyAgent(UserProxyAgent):
         # return await aioconsole.ainput(prompt)
 
 
-EMPTY_PLAN_NOTE = ("Your plan has no steps, but no agent has been tried in this run. Every agent listed to you is switched on and "
-                   "connected; what earlier runs could not reach is not a reason to skip this one. Plan the steps with those agents.")
-MAX_SAME_PLAN_ANSWERS = 3  # the same answer to "Approve the plan?" this many times in a row ends the run
-SKIPPED = "The user skipped the questions. Proceed with the stated assumptions and sensible defaults; do not ask again."
-
-
 class FormProxyAgent(CustomUserProxyAgent):
     """User proxy that shows the clarifier's questions as a form card and returns the answers.
 
@@ -624,10 +615,7 @@ class Omni:
                     for app in connected_apps:
                         desc = app_capabilities.get(app, f"{app.lower()} — connected")
                         app_context += f"- **{app}**: {desc}\n"
-                    app_context += (
-                        "\nFor tasks involving connected apps, use the corresponding capability name "
-                        "(e.g., 'email_sender' for Gmail, 'google_calendar' for Google Calendar).\n"
-                    )
+                    app_context += "\nA connected app is used through the capability listed for it in available_capabilities.\n"
 
                 if not_connected:
                     app_context += "\n### Available to Connect (NOT yet connected):\n"
@@ -635,12 +623,8 @@ class Omni:
                         desc = app_capabilities.get(app, f"{app.lower()}")
                         app_context += f"- **{app}**: {desc}\n"
 
-                app_context += (
-                    "\nCRITICAL RULE: If a user's task requires an app that is NOT connected, "
-                    "you MUST use 'manual_verification' capability to tell the user: "
-                    "\"This task requires [App Name] to be connected. Please connect it in Settings > Connections, "
-                    "then try again.\" Do NOT attempt the task with any workaround.\n"
-                )
+                app_context += ("\nA task that needs an app that is NOT connected is not planned: "
+                                "overall_strategy says which app to connect in Settings > Connections.\n")
 
                 self._apps_context = app_context
                 logger.info(f"Updated planner: {len(connected_apps)} connected, {len(not_connected)} available to connect")
@@ -706,9 +690,9 @@ class Omni:
     def _set_cancellation_token(self, cancellation_token):
         self.cancellation_token = cancellation_token
 
-    async def refresh_user_context(self) -> None:
+    async def refresh_user_context(self) -> bool:
         """Rebuild every step's prompt from the user's settings as they are now (Settings > Orchestrator, Agents and
-        Memory), and register the user's own agents. Runs before every task."""
+        Memory), and register the user's own agents. Runs before every task; False when it failed."""
         try:
             cards = await orchestrator.user_cards(self.user_id, self.chat_id)
             listed = orchestrator.render(cards) + orchestrator.specialists_block()
@@ -718,8 +702,6 @@ class Omni:
             self.conversation_agent.update_system_message(mine["conversation"])
             self.clarifier.update_system_message(orchestrator.with_cards(mine["clarifier"], listed) + notes)
             self.planner.update_system_message(await orchestrator.planner_prompt(self.user_id, self.chat_id) + getattr(self, "_apps_context", ""))
-            self.agent_aligner.update_system_message(mine["aligner"])
-            self.agent_router.update_system_message(orchestrator.with_cards(mine["router"], listed))
             self.manual_verification.update_system_message(mine["verification"])
             self.process_completion.update_system_message(mine["wrap_up"])
             for c in cards:
@@ -728,8 +710,10 @@ class Omni:
                         self._persona_function(c["name"]), caller=self.agent_caller, executor=self.agent_executor,
                         name=c["name"], description=f"{c['display_name']} (the user's own agent). {c['call_when']}"[:1000],
                     )
+            return True
         except Exception as e:
-            logger.warning(f"Planner prompts not refreshed: {e}")
+            logger.exception(f"Planner prompts not refreshed: {e}")
+            return False
 
     def set_task_id(self, task_id):
         """Set the current task ID for tracking."""
@@ -1055,10 +1039,8 @@ class Omni:
 
     def get_planner(self):
         """Create and configure the planner agent."""
-        llm_config_name = (
-            self.groupchat_config.get_agent_config("conversation_agent").llm_config
-            or "default"
-        )
+        agent_config = self.groupchat_config.get_agent_config("planner_agent") or self.groupchat_config.get_agent_config("conversation_agent")
+        llm_config_name = agent_config.llm_config or "default"
         llm_planner_agent = _steady(LLMConfigManager.get_config(llm_config_name))
         llm_planner_agent["response_format"] = PlannerResponse
         return autogen.AssistantAgent(
@@ -1079,34 +1061,24 @@ class Omni:
         )
 
     def get_agent_aligner(self):
-        """Create and configure the agent aligner."""
-        llm_config_name = (
-            self.groupchat_config.get_agent_config("agent_aligner").llm_config
-            or "default"
-        )
-        llm_agent_aligner = _steady(LLMConfigManager.get_config(llm_config_name))
-        llm_agent_aligner["response_format"] = AgentSelectionResponse
-        return autogen.AssistantAgent(
+        """The aligner calls no model: who acts next follows from the plan (loop.align)."""
+        aligner = autogen.AssistantAgent(
             name="agent_aligner",
-            llm_config=llm_agent_aligner,
+            llm_config=False,
             description="This agent will align the whole process and will share which agent will work next. ",
-            system_message=prompts.agent_aligner,
         )
+        aligner.register_reply([autogen.Agent, None], self._align, position=0)
+        return aligner
 
     def get_agent_router(self):
-        """Create and configure the agent router."""
-        llm_config_name = (
-            self.groupchat_config.get_agent_config("agent_router").llm_config
-            or "default"
-        )
-        llm_agent_router = _steady(LLMConfigManager.get_config(llm_config_name))
-        llm_agent_router["response_format"] = CapabilityRoutingResponse
-        return autogen.AssistantAgent(
+        """The router calls no model: the next steps go out in the planner's own words (loop.route)."""
+        router = autogen.AssistantAgent(
             name="agent_router",
-            llm_config=llm_agent_router,
+            llm_config=False,
             description="""From the initial information route to the capability which will solve the user's question.""",
-            system_message=prompts.agent_router.replace(orchestrator.AGENTS_SLOT, orchestrator.render(orchestrator.card_list([], {}))),
         )
+        router.register_reply([autogen.Agent, None], self._route, position=0)
+        return router
 
     def get_agent_caller(self):
         """Create and configure the agent caller."""
@@ -1186,11 +1158,13 @@ class Omni:
         )
         llm_config_mini = LLMConfigManager.get_config(llm_config_name)
         llm_config_mini["response_format"] = ClarifierResponse
-        return autogen.AssistantAgent(
+        verifier = autogen.AssistantAgent(
             name="manual_verification",
             llm_config=llm_config_mini,
             system_message=prompts.manual_verification,
         )
+        verifier.register_reply([autogen.Agent, None], self._show_guard_card, position=0)  # a limit reached asks without the model
+        return verifier
 
     def get_user_input(self):
         """Create and configure the user input agent."""
@@ -1217,69 +1191,15 @@ class Omni:
             system_message=prompts.process_completion,
         )
 
-    # A reply to the plan that only says yes; anything else is a change the planner works in.
-    _APPROVAL = re.compile(r"^\s*(yes|yep|ok|okay|sure|proceed|continue|go ahead|approved?|looks good|lgtm)"
-                           r"([\s,.!]+(yes|ok|okay|sure|looks good|go ahead|proceed|please|thanks))*[\s.!]*$", re.I)
-
-    @classmethod
-    def _is_approval(cls, content: Any) -> bool:
-        return bool(cls._APPROVAL.match(str(content or "")))
-
-    @staticmethod
-    def _same_plan_answer(messages: list) -> int:
-        """How many plan-approval answers in a row, ending with the last message, are the same text."""
-        answers = [str(m.get("content") or "").strip().lower() for m in messages if m.get("name") == "get_user_acceptance"]
-        return next((i for i, a in enumerate(reversed(answers)) if a != answers[-1]), len(answers))
-
-    @staticmethod
-    def _skipped_verification(messages: list) -> bool:
-        """The user skipped a "Your call" form (manual_verification's) since their last request."""
-        start = max((i for i, m in enumerate(messages) if m.get("name") == "chat_manager"), default=0)
-        asker = None
-        for m in messages[start:]:
-            if m.get("name") in ("clarifier", "manual_verification"):
-                asker = m.get("name")
-            elif m.get("name") == "user_form" and asker == "manual_verification" and str(m.get("content") or "").startswith(SKIPPED):
-                return True
-        return False
-
-    @staticmethod
-    def _request_text(content: Any) -> str:
-        """The text of a request: chat_manager's content is str({"task": ..., "files": ...})."""
-        try:
-            parsed = ast.literal_eval(str(content or ""))
-        except (ValueError, SyntaxError):
-            return str(content or "")
-        return str(parsed.get("task") or "") if isinstance(parsed, dict) else str(content)
-
-    @staticmethod
-    def _assignments(messages: list) -> list[dict]:
-        """The task assignments of the router's latest message."""
-        for m in reversed(messages):
-            if m.get("name") == "agent_router":
-                try:
-                    return [a for a in json.loads(m["content"]).get("task_assignments") or [] if isinstance(a, dict)]
-                except (TypeError, ValueError, KeyError, AttributeError):
-                    return []
-        return []
-
-    @staticmethod
-    def _assigned(messages: list) -> set[str]:
-        """The capabilities the router's latest assignment names."""
-        return {str(a.get("capability")) for a in Omni._assignments(messages)}
-
-    @staticmethod
-    def _direct_calls(messages: list, tools: list) -> list | None:
-        """The tool calls for the router's assignment just made, when every agent it names takes only the task
-        (personas, specialists, email_sender); None leaves the pick to the caller model (an app tool's own fields)."""
-        if not messages or messages[-1].get("name") != "agent_router":
-            return None
-        takes_task = {t["function"]["name"] for t in tools if set(t["function"].get("parameters", {}).get("properties") or {}) == {"query"}}
-        tasks = Omni._assignments(messages)
-        if not tasks or any(a.get("capability") not in takes_task or not a.get("task") for a in tasks):
-            return None
-        return [{"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
-                 "function": {"name": a["capability"], "arguments": json.dumps({"query": str(a["task"])})}} for a in tasks]
+    # The decisions live in src/omni/loop.py; these are the names other code calls them by.
+    _is_approval = staticmethod(loop.is_approval)
+    _same_plan_answer = staticmethod(loop.same_plan_answer)
+    _skipped_verification = staticmethod(loop.skipped_verification)
+    _request_text = staticmethod(loop.request_text)
+    _assigned = staticmethod(loop.assigned)
+    _direct_calls = staticmethod(loop.direct_calls)
+    _caller_stopped_mid_plan = staticmethod(loop.caller_stopped_mid_plan)
+    _has_pending_plan = staticmethod(loop.has_pending_plan)
 
     def _call_assigned_agent(self, recipient, messages=None, sender=None, config=None):
         # The router already named the agent and wrote its task. Asking the model to pick again went wrong once a chat
@@ -1287,194 +1207,35 @@ class Omni:
         calls = self._direct_calls(self.groupchat.messages, recipient.llm_config.get("tools") or [])
         return (True, {"role": "assistant", "content": None, "tool_calls": calls}) if calls else (False, None)
 
-    @staticmethod
-    def _empty_first_plan(messages: list) -> bool:
-        """The run's first plan has no steps and no agent has run yet: a task closed on a guess that nothing can do it
-        (817f8f3c), not on a try. Asked again once; a second empty plan stands."""
-        run = messages[next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("name") == COMPLETION), -1) + 1:]
-        try:
-            empty = not json.loads(run[-1]["content"]).get("breakdown")
-        except (TypeError, ValueError, KeyError, AttributeError, IndexError):
-            return False
-        return empty and not any(m.get("name") in ("agent_executor", "agent_router") or m.get("content") == EMPTY_PLAN_NOTE for m in run)
+    def _align(self, recipient, messages=None, sender=None, config=None):
+        # read now, not at construction: the user's own agents and connected apps are registered after it
+        registered = {t["function"]["name"] for t in self.agent_caller.llm_config.get("tools") or []}
+        return True, json.dumps(loop.align(self.groupchat.messages, registered))
 
-    @staticmethod
-    def _caller_stopped_mid_plan(messages: list) -> bool:
-        """The caller answered in prose (blocked, a detail missing, a step it did not run) while the plan has steps left."""
-        if len(messages) < 2 or messages[-2].get("name") != "agent_caller":
-            return False
-        plan = next((m for m in reversed(messages) if m.get("name") == "planner_agent"), None)
-        try:
-            return json.loads(plan["content"]).get("overall_status") != "completed"
-        except (TypeError, ValueError, KeyError, AttributeError):
-            return False
+    def _route(self, recipient, messages=None, sender=None, config=None):
+        return True, json.dumps(loop.route(self.groupchat.messages))
 
-    @staticmethod
-    def _has_pending_plan(messages: list) -> bool:
-        """Check whether an approved plan is still waiting to be executed.
+    def _show_guard_card(self, recipient, messages=None, sender=None, config=None):
+        form = loop.guard_form(self.groupchat.messages)
+        return (True, json.dumps(form)) if form else (False, None)
 
-        Scans backwards for the first meaningful marker:
-        - process_completion_agent: the workflow already closed out, nothing pending
-        - get_user_acceptance: the user approved a plan, keep looking for that plan
-        - planner_agent: the plan itself; pending when it was approved and its
-          overall_status is not "completed"
-
-        Args:
-            messages: Group chat messages, oldest first.
-
-        Returns:
-            True if an approved plan still has work left to do.
-        """
-        approved = False
-        for msg in reversed(messages):
-            name = msg.get("name")
-            if name == "process_completion_agent":
-                return False
-            if name == "get_user_acceptance":
-                approved = approved or Omni._is_approval(msg.get("content"))
-            elif name == "planner_agent":
-                try:
-                    status = json.loads(msg.get("content") or "{}").get(
-                        "overall_status"
-                    )
-                except (TypeError, ValueError):
-                    return False
-                return approved and status != "completed"
-        return False
-
-    # dynamic, query classification and agent selection  conditional chat routing for task agent and manual verification
     def custom_speaker_selection_func(self, last_speaker: Any, groupchat: Any) -> Any:
-        """Select the next speaker based on conversation state and agent responses."""
+        """The next speaker, as loop.next_speaker decides it; a note it returns is added to the chat first."""
         try:
             self._check_cancellation()
-
             messages = groupchat.messages
-            try:
-                if last_speaker.name in ["planner_agent"]:
-                    status = json.loads(messages[-1]["content"]).get("overall_status")
-                    if status == "completed" and self._empty_first_plan(messages):
-                        note = {"role": "user", "name": LEDGER, "content": EMPTY_PLAN_NOTE}
-                        messages.append(note)  # the group's record; the planner answers from its own, so it is sent too
-                        self.manager.send(note, self.planner, request_reply=False, silent=True)
-                        return self.planner
-                    if status == "completed":
-                        return groupchat.agent_by_name("process_completion_agent")
-            except Exception as e:
-                logger.error(f"Error parsing planner_agent message: {e}")
-
-            if last_speaker.name == "chat_manager" and signal_play.is_goal(self._request_text(messages[-1].get("content"))):
-                return groupchat.agent_by_name("planner_agent")  # a goal from Brain_Hands arrives complete: nothing to judge or ask
-            if len(messages) == 1:
-                # judge a question and understand if the question is a task or  general conversation
-                return groupchat.agent_by_name("judge_question")
-            if last_speaker.name in ["judge_question"]:
-                if "task_oriented" in messages[-1]["content"]:
-                    # ask for missing inputs first; the planner runs after the answers
-                    return groupchat.agent_by_name("clarifier")
-                # if it is a general conversation then route to conversation agent
-                if "conversation" in messages[-1]["content"]:
-                    return groupchat.agent_by_name("conversation_agent")
-
-            # Agent Aligner will align the process and will route to the next agent
-            if last_speaker.name == "agent_aligner":
-                if "agent_router" in messages[-1]["content"]:
-                    return groupchat.agent_by_name("agent_router")
-                elif "manual_verification" in messages[-1]["content"]:
-                    return groupchat.agent_by_name("manual_verification")
-                elif "process_completion" in messages[-1]["content"]:
-                    return groupchat.agent_by_name("process_completion_agent")
-
-            # clarifier: show the form when it has questions, otherwise plan straight away
-            if last_speaker.name == "clarifier":
-                try:
-                    form = json.loads(messages[-1]["content"])
-                except (TypeError, ValueError):
-                    form = {}
-                if form.get("needs_input") and form.get("questions"):
-                    return groupchat.agent_by_name("user_form")
-                return groupchat.agent_by_name("planner_agent")
-
-            # the form's answers go to whoever asked: intake -> planner, mid-plan -> aligner
-            if last_speaker.name == "user_form":
-                asked_by = next((m.get("name") for m in reversed(messages[:-1]) if m.get("name") in ("clarifier", "manual_verification")), "clarifier")
-                return groupchat.agent_by_name("planner_agent" if asked_by == "clarifier" else "agent_aligner")
-
-            # inner loop planner agent will report back to aligner agent
-            if last_speaker.name in ["planner_agent"]:
-                if len(messages) >= 2 and messages[-2]["name"] in ("chat_manager", "judge_question", "clarifier", "user_form", "get_user_acceptance"):
-                    # prompt = json.dumps({"agent":"get_user_acceptance", "prompt":"Please confirm if you want to proceed with the plan generated by the planner agent."})
-                    # answer = async_to_sync(self.input_function(prompt))
-                    return groupchat.agent_by_name("get_user_acceptance")
-                else:
-                    return groupchat.agent_by_name("agent_aligner")
-
-            # inner loop planner agent will report back to aligner agent
-            if last_speaker.name in ["get_user_acceptance"]:
-                if self._is_approval(messages[-1].get("content")):
-                    return groupchat.agent_by_name("agent_aligner")
-                if self._same_plan_answer(messages) >= MAX_SAME_PLAN_ANSWERS:
-                    # the same change asked again after re-plans: end instead (a caller's free text re-planned 50 times in 130 s)
-                    return groupchat.agent_by_name("process_completion_agent")
-                return groupchat.agent_by_name("planner_agent")  # the user asked for changes: re-plan, then ask again
-            # if last_speaker.name in ["user_input"]:
-            #     return groupchat.agent_by_name("agent_aligner")
-
-            # manual verification now produces a form; the user_form proxy shows it
-            if last_speaker.name in ["manual_verification"]:
-                try:
-                    form = json.loads(messages[-1]["content"])
-                except (TypeError, ValueError):
-                    form = {}
-                if form.get("questions"):
-                    # asked again after a skip, the details it needs have no default: end with what is missing instead of
-                    # re-asking (a caller that kept skipping got the same form 17 times in a minute)
-                    if self._skipped_verification(messages[:-1]):
-                        return groupchat.agent_by_name("process_completion_agent")
-                    return groupchat.agent_by_name("user_form")
-                return groupchat.agent_by_name("user_input")
-            if last_speaker.name in ["user_input"]:
-                return groupchat.agent_by_name("agent_aligner")
-
-            # how the sequential processes will get called
-            if last_speaker.name == "agent_router":
-                # Nothing to run means an input is missing: ask through a form
-                # instead of letting the caller write prose the user must parse.
-                try:
-                    routing = json.loads(messages[-1]["content"])
-                except (TypeError, ValueError):
-                    routing = {}
-                assignments = routing.get("task_assignments") if isinstance(routing, dict) else None
-                if not assignments or all(
-                    str(a.get("capability", "")).lower() in ("manual_verification", "user_verification")
-                    for a in assignments if isinstance(a, dict)
-                ):
-                    return groupchat.agent_by_name("manual_verification")
-                return groupchat.agent_by_name("agent_caller")
-            if last_speaker.name == "agent_caller":
-                # If agent_caller made a tool call, route to executor
-                if messages[-1].get("tool_calls"):
-                    return groupchat.agent_by_name("agent_executor")
-                # If agent_caller gave a text response (no tool call), route to conversation
-                return groupchat.agent_by_name("conversation_agent")
-            if last_speaker.name == "conversation_agent" and self._caller_stopped_mid_plan(messages):
-                # Wait for the user's reply and carry on, instead of ending with the plan half done: over the MCP the
-                # calling agent gets this as a question and can send the verified detail (a run ended "still pending").
-                return groupchat.agent_by_name("user_input")
-            if last_speaker.name == "agent_executor":
-                return groupchat.agent_by_name("planner_agent")
-            if last_speaker.name == "chat_manager":
-                # A plan that was approved but never finished resumes on a short "ok" / "continue"; otherwise that is
-                # classified as small talk and the accepted plan is never carried out. Anything longer is a new request:
-                # resuming took it over (an outreach re-run on a stopped chat ended at once, its new task never read).
-                if self._is_approval(self._request_text(messages[-1].get("content"))) and self._has_pending_plan(messages):
-                    return groupchat.agent_by_name("agent_aligner")
-                return groupchat.agent_by_name("judge_question")
-
-            return None
+            goal = last_speaker.name == loop.REQUEST and signal_play.is_goal(loop.request_text(messages[-1].get("content")))
+            speaker, note = loop.next_speaker(messages, last_speaker.name, goal)
+            if speaker is None:
+                return None
+            agent = groupchat.agent_by_name(speaker)
+            if note:
+                message = {"role": "user", "name": LEDGER, "content": note}
+                messages.append(message)  # the group's record; the agent answers from its own, so it is sent too
+                self.manager.send(message, agent, request_reply=False, silent=True)
+            return agent
         except asyncio.CancelledError:
             logger.info(f"Speaker selection cancelled for session {self.chat_id}")
-            # Return process_completion to gracefully end the chat
-            # return groupchat.agent_by_name("process_completion_agent")
             raise
 
     def get_agents(self):
@@ -1492,6 +1253,7 @@ class Omni:
         self.get_user_acceptance = self.get_user_acceptance()
         self.user_input = self.get_user_input()
         self.process_completion = self.get_process_completion()
+        context.install(self)
         return [
             self.judge_question,
             self.conversation_agent,

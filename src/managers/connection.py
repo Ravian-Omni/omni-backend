@@ -21,9 +21,11 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from src.configs.datetime_utils import dt
 from src.configs.llm_configs_manager import LLMConfigManager
+from src.configs.settings import settings
 from src.managers.cancellation_token import CancellationToken
-from src.database import mark_run, run_started, unmark_run
-from src.omni import signal_play
+from src.database import mark_run, run_started, unmark_run, update_chat_history
+from src.omni import loop, signal_play
+from src.omni.memory import restore_stored
 from src.utilities.async_errors import (
     AsyncErrorCode,
     AsyncErrorDetails,
@@ -284,6 +286,19 @@ class WebSocketManager:
         if title := await chat_title.retitle(session_id, moment, text or ""):
             await self._send_message(session_id, {"type": "chat_title", "title": title, "timestamp": dt.now_iso()})
 
+    async def _record_end(self, session_id: str, omni, task_id: str, kind: str = "", error: str = "") -> None:
+        """Keep why an orchestrator run ended, in the chat's raw history only, so no agent reads it. `kind` names an ending
+        that never went through the group chat (refused, direct); failing to keep it does not touch the run."""
+        try:
+            stopped = self._stop_flags.get(session_id, False)
+            error = "" if stopped else error[:300]
+            reason = kind if kind and not (stopped or error) else loop.end_reason(omni.groupchat.messages, stopped=stopped, error=error)
+            logger.info(f"Run ended for session {session_id}: {reason}")
+            await update_chat_history(session_id, {"role": "assistant", "name": "run_end", "raw_message": {"type": "run_end", "reason": reason, "error": error},
+                                                   "usage": {}, "task_id": task_id}, settings.OMNI_COLLECTION)
+        except Exception as e:
+            logger.warning(f"Why the run ended was not recorded for session {session_id}: {e}")
+
     async def start_chat_stream(
         self,
         session_id: str,
@@ -329,6 +344,8 @@ class WebSocketManager:
         async with self._tasks_lock:
             self._cancellation_tokens[session_id] = cancellation_token
 
+        orchestrated = hasattr(getattr(omni, "manager", None), "refuse")  # not a single capability's own chat
+        task_id, reason, agent, recorded = str(uuid.uuid4()), "", "", False
         try:
             # Send initial message if provided
             if initial_message:
@@ -347,11 +364,14 @@ class WebSocketManager:
             omni._set_cancellation_token(
                 self._cancellation_tokens.get(session_id, None)
             )
-            omni.set_task_id(str(uuid.uuid4()))
-            await omni.refresh_user_context()
-            request, reason = initial_message.get("task"), ""
-            agent = ""
-            if hasattr(omni.manager, "refuse"):  # only the orchestrator takes Brain_Hands' goals
+            omni.set_task_id(task_id)
+            if await omni.refresh_user_context() is False:
+                # shortcut: only logged, as the page has no notice that leaves a run going (its "error" ends it)
+                logger.warning(f"Agent settings not loaded for session {session_id}: this task runs without them")
+            if orchestrated:
+                await restore_stored(omni, session_id)
+            request = initial_message.get("task")
+            if orchestrated:  # only the orchestrator takes Brain_Hands' goals
                 agent, request = signal_play.direct(request)
                 if signal_play.is_goal(request):
                     request, reason = signal_play.prepare(request)
@@ -373,6 +393,9 @@ class WebSocketManager:
             # Wait for completion or cancellation
             await task
             await unmark_run(session_id)  # it ended; a cut-short run (the process died) never gets here
+            if orchestrated:
+                recorded = True
+                await self._record_end(session_id, omni, task_id, kind="refused" if reason else "direct" if agent else "")
 
             # Thread-safe status check
             async with self._flags_lock:
@@ -412,6 +435,8 @@ class WebSocketManager:
 
         except asyncio.CancelledError:
             logger.info(f"Omni session {session_id} was cancelled")
+            if orchestrated and not recorded and self._stop_flags.get(session_id):  # without a stop it was cut short, and resumes
+                await self._record_end(session_id, omni, task_id)
             await self._send_message(
                 session_id,
                 {
@@ -424,6 +449,8 @@ class WebSocketManager:
             )
         except Exception as e:
             await unmark_run(session_id)  # a run that failed is not resumed
+            if orchestrated and not recorded:
+                await self._record_end(session_id, omni, task_id, error=str(e) or type(e).__name__)
             error = create_error(
                 AsyncErrorCode.TASK_EXECUTION_FAILED,
                 "start_chat_stream",

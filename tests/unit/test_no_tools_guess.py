@@ -20,8 +20,7 @@ PAST = [m("chat_manager", "earlier"), m("agent_executor", "ran"), m("process_com
 
 def select(messages):
     sent = []
-    planner = SimpleNamespace(name="planner_agent")
-    me = SimpleNamespace(_check_cancellation=lambda: None, _empty_first_plan=Omni._empty_first_plan, planner=planner,
+    me = SimpleNamespace(_check_cancellation=lambda: None,
                          manager=SimpleNamespace(send=lambda msg, to, **kw: sent.append((msg["content"], to.name))))
     chat = SimpleNamespace(messages=messages, agent_by_name=lambda n: SimpleNamespace(name=n))
     return Omni.custom_speaker_selection_func(me, SimpleNamespace(name="planner_agent"), chat).name, sent

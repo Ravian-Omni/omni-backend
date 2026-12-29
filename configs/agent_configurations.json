@@ -13,12 +13,6 @@
             "planner_agent": {
                 "llm_config": "gpt_4_1_mini"
             },
-            "agent_aligner": {
-                "llm_config": "gpt_4_1_mini"
-            },
-            "agent_router": {
-                "llm_config": "gpt_4_1_mini"
-            },
             "agent_caller": {
                 "llm_config": "gpt_4_1_mini"
             },

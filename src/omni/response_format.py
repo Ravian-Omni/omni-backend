@@ -3,11 +3,6 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from src.omni.country_data import country_codes
-from src.omni.omni_handlers import _get_user_country
-
-country = _get_user_country(country_codes)
-
 
 # omni_planner_response_format = {
 #     "$defs": {
@@ -116,6 +111,7 @@ class Task(BaseModel):
     capability: str = Field(..., description="The assign_as value of a capability from available_capabilities (e.g. lead_finder): a built-in agent, a connected-app specialist (starting with mcp_) or one of the user's own agents (starting with custom_)")
     status: Status
     details: str
+    parallel: bool = Field(..., description="True only when the task can run at the same time as the task before it, needing nothing that one produces; false for the first task")
     estimated_time: str = Field(
         ...,
         description="The estimated time for completing this task, in hours (or minutes, depending on your preference). e.g., '2 hours', '30 minutes'",
@@ -140,229 +136,6 @@ class PlannerResponse(BaseModel):
         ...,
         description="Total estimated time, at most four words, e.g. '5 hours' or '90 minutes'. No sentences: it is shown in a narrow header.",
     )
-
-
-# omni_agent_aligner_rf={
-#   "$defs": {
-#     "Step": {
-#       "properties": {
-#         "question": {
-#           "title": "Question",
-#           "type": "string"
-#         },
-#         "thought": {
-#           "title": "Thought",
-#           "type": "string"
-#         },
-#         "action": {
-#           "title": "Action",
-#           "type": "string",
-#           "enum": ["agent_router", "process_completion"]
-#         }
-#       },
-#       "required": [
-#         "question",
-#         "thought",
-#         "action"
-#       ],
-#       "title": "Step",
-#       "type": "object"
-#     }
-#   },
-#   "properties": {
-#     "steps": {
-#       "items": {
-#         "$ref": "#/$defs/Step"
-#       },
-#       "title": "Steps",
-#       "type": "array"
-#     },
-#     "final_answer": {
-#       "title": "Final Answer",
-#       "type": "string",
-#       "enum": ["agent_router", "process_completion"]
-#     }
-#   },
-#   "required": [
-#     "steps",
-#     "final_answer"
-#   ],
-#   "title": "AgentSelectionResponse",
-#   "type": "object"
-# }
-
-
-# from pydantic import BaseModel, Field
-# from typing import List, Literal
-
-# class Step(BaseModel):
-#     question: str = Field(..., title="Question")
-#     thought: str = Field(..., title="Thought")
-#     action: Literal["agent_router", "process_completion"] = Field(..., title="Action")
-
-# class AgentSelectionResponse(BaseModel):
-#     steps: List[Step] = Field(..., title="Steps")
-#     final_answer: Literal["agent_router", "process_completion"] = Field(..., title="Final Answer")
-
-#############################################
-# Omni Agent Orchetrator Response Format    #
-#
-#############################################
-
-
-AllowedAgents = Literal[
-    "Planner_Agent", "agent_router", "process_completion", "manual_verification"
-]
-
-
-class Step(BaseModel):
-    """Model for individual reasoning step in agent selection."""
-
-    question: str = Field(..., title="Question", min_length=1)
-    thought: str = Field(..., title="Thought", min_length=1)
-    action: AllowedAgents = Field(..., title="Action", min_length=1)
-
-
-class AgentSelectionResponse(BaseModel):
-    """Model for agent selection response with reasoning steps."""
-
-    steps: list[Step] = Field(..., title="Steps")
-    final_answer: AllowedAgents = Field(..., title="Final Answer")
-
-    @field_validator("final_answer")
-    @classmethod
-    def validate_single_agent_final(cls, value):
-        """Validate that final_answer is one of the allowed agents."""
-        if value not in (
-            "Planner_Agent",
-            "agent_router",
-            "process_completion",
-            "manual_verification",
-        ):
-            raise ValueError(
-                "Final answer must be one of: Planner_Agent, agent_router, process_completion, manual_verification"
-            )
-        return value
-
-    @field_validator("steps")
-    @classmethod
-    def validate_single_agent_in_steps(cls, steps):
-        """Validate that each step's action is one of the allowed agents."""
-        for step in steps:
-            if step.action not in (
-                "Planner_Agent",
-                "agent_router",
-                "process_completion",
-                "manual_verification",
-            ):
-                raise ValueError(
-                    "Each step's action must be one of: Planner_Agent, agent_router, process_completion, manual_verification"
-                )
-        return steps
-
-
-# from pydantic import BaseModel, Field, validator
-# from typing import List, Literal
-
-# AllowedAgents = Literal["Planner_Agent", "agent_router", "process_completion", "manual_verification"]
-
-# class Step(BaseModel):
-#     question: str = Field(..., title="Question")
-#     thought: str = Field(..., title="Thought")
-#     action: AllowedAgents = Field(..., title="Action")
-
-# class AgentSelectionResponse(BaseModel):
-#     steps: List[Step] = Field(..., title="Steps")
-#     final_answer: AllowedAgents = Field(..., title="Final Answer")
-
-#     @validator("final_answer")
-#     def validate_single_agent_final(cls, value):
-#         if value not in ("Planner_Agent", "agent_router", "process_completion", "manual_verification"):
-#             raise ValueError("Final answer must be one of: agent_router, process_completion")
-#         return value
-
-#     @validator("steps", each_item=True)
-#     def validate_single_agent_in_steps(cls, step):
-#         if step.action not in ("Planner_Agent", "agent_router", "process_completion", "manual_verification"):
-#             raise ValueError("Each step's action must be one of: agent_router, process_completion")
-#         return step
-
-
-class Capability(str, Enum):
-    """Enum for routing agent capabilities."""
-
-    LEAD_FINDER = "lead_finder"
-    BUYER_FINDER = "buyer_finder"
-    CONTACT_ENRICHER = "contact_enricher"
-    CAMPAIGN_STRATEGIZER = "campaign_strategizer"
-    CAMPAIGN_BUILDER = "campaign_builder"
-    OUTREACH = "outreach"
-    INBOX_AGENT = "inbox_agent"
-    ML_ENGINEER = "ml_engineer"  # Data Analyst: reads and analyses the user's files
-    PYTHON_DEVELOPER = "python_developer"
-    WEB_SURFER = "web_surfer"
-    COMPANY_RESEARCHER = "company_researcher"
-    SIGNAL_PLAY = "signal_play"
-    MEETING_PREP = "meeting_prep"
-    RECOVERY_NOTE = "recovery_note"
-    EMAIL_SENDER = "email_sender"
-
-
-class TaskCapabilityMapping(BaseModel):
-    """Model for mapping tasks to capabilities."""
-
-    task: str = Field(
-        ...,
-        title="Task",
-        description="The complete details of the task needs to be executed",
-    )
-    capability: str = Field(
-        ..., title="Capability", description="The capability to handle this task"
-    )
-    task_id: int | None = Field(
-        None, title="Task ID", description="Optional task identifier"
-    )
-    priority: int | None = Field(
-        None, title="Priority", description="Task priority for execution order"
-    )
-
-    @field_validator("capability")
-    @classmethod
-    def validate_capability(cls, value):
-        """Ensure only valid capabilities are assigned."""
-        valid_capabilities = {c.value for c in Capability} | {"manual_verification"}
-        name = getattr(value, "value", value)
-        if name not in valid_capabilities and not str(name).startswith("mcp_"):
-            raise ValueError(
-                f"Capability must be one of: {sorted(valid_capabilities)} or a connected-app specialist (mcp_...)"
-            )
-        return name
-
-
-class CapabilityRoutingResponse(BaseModel):
-    """Model for capability routing response with task assignments."""
-
-    task_assignments: list[TaskCapabilityMapping] = Field(
-        ..., title="Task Assignments", description="List of task to capability mappings"
-    )
-    execution_notes: str | None = Field(
-        None,
-        title="Execution Notes",
-        description="Additional notes about task dependencies or parallel execution",
-    )
-    has_dependencies: bool = Field(
-        False,
-        title="Has Dependencies",
-        description="Whether tasks have dependencies requiring sequential execution",
-    )
-
-    @field_validator("task_assignments")
-    @classmethod
-    def validate_non_empty_assignments(cls, value):
-        """Ensure at least one task assignment is provided."""
-        if not value:
-            raise ValueError("At least one task assignment must be provided")
-        return value
 
 
 # class QuestionType(str, Enum):
@@ -441,46 +214,6 @@ class ConfidenceLevel(str, Enum):
     LOW = "Low"
 
 
-class UserCountry(BaseModel):
-    """Pydantic model for user country information."""
-
-    country_code: str | None = Field(
-        None, description="ISO country code (e.g., 'US', 'GB', 'IN')", example="US"
-    )
-    country_name: str | None = Field(
-        None, description="Full country name", example="Great Britain"
-    )
-
-    @classmethod
-    def detect_country(cls) -> "UserCountry":
-        """Detect user's country using the imported function."""
-        try:
-            country = _get_user_country(country_codes)
-            return cls(
-                country_code=country.get("code") if isinstance(country, dict) else None,
-                country_name=(
-                    country.get("name")
-                    if isinstance(country, dict)
-                    else str(country) if country else None
-                ),
-            )
-        except Exception:
-            return cls(country_code=None, country_name=None)
-
-
-class UserDetails(BaseModel):
-    """User information model."""
-
-    full_name: str = Field(..., description="User's full name")
-    email: str = Field(..., description="User's email address")
-    date_of_birth: str = Field(
-        ..., description="User's date of birth (YYYY-MM-DD format)"
-    )
-    gender: str = Field(..., description="User's gender")
-    country: str = Field(..., description="User's country code")
-    date: str = Field(..., description="Current date")
-
-
 class QuestionClassification(BaseModel):
     """Pydantic model for question classification results.
 
@@ -541,8 +274,6 @@ class QuestionClassification(BaseModel):
     #     ),
     #     example="15-20 minutes",
     # )
-
-    user_details: UserDetails = Field(..., description="User information for context")
 
     # user_country_code: str = Field(
     #     ...,
