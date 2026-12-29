@@ -5,10 +5,11 @@ the owner claims it, edits the drafted reply and sends it from the handoff card.
 """
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from src.agent_runtime import prefs
-from src.database import save_handoff
+from src.configs.datetime_utils import dt
+from src.database import due_snoozes, list_suppressed, save_handoff, update_handoff
 
 WORK_HOURS = (9, 17)  # meeting times are offered on weekdays inside these hours, the user's local time
 
@@ -43,6 +44,26 @@ async def open_handoff(ctx, *, contact: str, route: str, reply: str, read: dict 
         intent=handoff["read"].get("intent", "other"), route=handoff["route"], draft=handoff["draft"],
         campaign_id=handoff["plan_id"], handoff_id=handoff["id"])
     return {**handoff, "owner_details": owner, "notified": notified}
+
+
+async def remind(handoff: dict, until: date) -> dict:
+    """Put a reply away until a day: wake() brings it back then."""
+    return await update_handoff(handoff["id"], route="snooze", status="done", read={**handoff["read"], "snooze_until": until.isoformat()})
+
+
+async def wake() -> list[dict]:
+    """The people who said "not now", or whom the user put off, and whose day has come: each is a reply to answer again
+    (route check_in), and its owner is told. One who opted out meanwhile stays away."""
+    back = []
+    for h in await due_snoozes(dt.now().date().isoformat()):
+        read, gone = {k: v for k, v in h["read"].items() if k != "snooze_until"}, await list_suppressed(h["user_id"])
+        if h["contact"] in gone or h["contact"].rsplit("@", 1)[-1] in gone:
+            await update_handoff(h["id"], read=read)
+            continue
+        back.append(await update_handoff(h["id"], route="check_in", status="open", draft="", read=read))
+        team = await prefs.get(h["user_id"], "team")
+        await notify(h["user_id"], back[-1], owner_for(team, h["contact"], h["owner"]), team)
+    return back
 
 
 def pick_slots(busy: list[tuple[datetime, datetime]], start: datetime, days: int = 5, minutes: int = 30, limit: int = 3) -> list[datetime]:
@@ -114,9 +135,10 @@ async def notify(user_id: str, handoff: dict, owner: dict | None, team: dict) ->
     from src.agent_runtime.tools.sales import composio_call, gmail_call
 
     who = owner["name"] if owner else "the shared inbox"
-    text = (f"Reply from {handoff['contact']} needs you ({handoff['route'].replace('_', ' ')}).\n"
-            f"> {handoff['reply'][:400]}\n"
-            f"Open DAXAGENT to read it and send the drafted answer." + ("" if owner else " Whoever takes it, claim it there."))
+    again = handoff["route"] == "check_in"
+    text = ((f"It is time to write to {handoff['contact']} again. They said:\n" if again else f"Reply from {handoff['contact']} needs you ({handoff['route'].replace('_', ' ')}).\n")
+            + f"> {handoff['reply'][:400]}\n"
+            + ("Open DAXAGENT, Replies, to write to them." if again else "Open DAXAGENT to read it and send the drafted answer.") + ("" if owner else " Whoever takes it, claim it there."))
     slack_to = (owner or {}).get("slack") or ("" if owner else team.get("slack_channel", ""))
     emails = [owner["email"]] if owner and owner.get("email") else ([] if owner else [m["email"] for m in team.get("members", []) if m.get("email")])
     done = []

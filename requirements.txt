@@ -14,6 +14,7 @@ httpx==0.28.1
 pypdf==6.18.1  # reads uploaded PDF creatives
 python-multipart==0.0.32  # creative uploads
 mcp==1.30.0
+mjml-python==1.5.0  # email templates: MJML to HTML that Outlook and phones show right (Rust, needs no Node)
 composio==0.15.0
 Jinja2>=3.1.0  # FastAPI Jinja2Templates (HTML pages served by src/main.py)
 langchain==0.3.25
@@ -38,6 +39,7 @@ uvicorn==0.34.3
 
 # ML Engineer persona runtime (analytics and model training in the project venv)
 pandas>=2.2
+tzdata  # time zones for the campaign schedule; slim containers have none
 matplotlib>=3.9
 scikit-learn>=1.5
 statsmodels>=0.14

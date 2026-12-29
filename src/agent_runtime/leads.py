@@ -70,11 +70,12 @@ def last_resorts(rows: list[dict[str, Any]]) -> dict[str, str]:
 
 
 def gate(row: dict[str, Any], suppressed: set[str], contacted: set[str], proven: set[str] = frozenset(),
-         resort: dict[str, str] | None = None) -> tuple[str, str]:
+         resort: dict[str, str] | None = None, opted_in: bool = False) -> tuple[str, str]:
     """("pass", "") or ("fail", why): the first check the row fails. proven: addresses this chat already wrote to without a
     bounce: the send showed they work, so they count as checked; every other check still applies. resort: the shared inboxes
     its list may write to (last_resorts): one of those needs no person's name, and passes every other check like any row;
-    one refused there because a person is listed at its company fails saying so."""
+    one refused there because a person is listed at its company fails saying so. opted_in: the user confirmed that these people
+    agreed to hear from them (schedule.py), so a free-mail address and one already written to are fine; the rest still applies."""
     name, email = _named(row), email_of(row)
     why_not = (resort or {}).get(email)
     allowed = why_not == ""
@@ -84,10 +85,10 @@ def gate(row: dict[str, Any], suppressed: set[str], contacted: set[str], proven:
         ("*" in name or "*" in email, "masked by the source"),
         (not email, "no email"),
         (is_shared(email) and not allowed, "shared or role inbox"),
-        (email.split("@")[-1] in FREE_MAIL, "free-mail address, not a business email"),
+        (email.split("@")[-1] in FREE_MAIL and not opted_in, "free-mail address, not a business email"),
         (not _checked(row) and email not in proven, f"email not verified: {_status(row)}" if _status(row) else "email not checked by the source"),
         (email in suppressed or email.split("@")[-1] in suppressed, "suppressed"),  # an address, or its whole domain
-        (email in contacted, "already written to"),
+        (email in contacted and not opted_in, "already written to"),
     ):
         if fails:
             return "fail", why
@@ -110,13 +111,19 @@ def _rows(path: str) -> list[dict[str, Any]]:
         return []
 
 
+def emailed(row: dict[str, Any], service: str = "") -> bool:
+    """Whether a send log row is an email that went out (through this service): not a postcard, which says nothing of the address."""
+    used = row.get("service") or "gmail"
+    return row.get("status") == "sent" and used != "lob" and (not service or used == service)
+
+
 async def proven(chat_id: str) -> set[str]:
-    """Addresses this chat sent to that have not bounced."""
+    """Addresses this chat emailed that have not bounced."""
     sent, bounced = set(), set()
     for record in await list_artifacts(chat_id):
         if record["kind"] == "send_log":
             for r in _rows(record["path"]):
-                (sent if r.get("status") == "sent" else bounced if r.get("status") == "bounced" else set()).add(str(r.get("to") or "").lower())
+                (sent if emailed(r) else bounced if r.get("status") == "bounced" else set()).add(str(r.get("to") or "").lower())
     return sent - bounced
 
 
@@ -151,7 +158,7 @@ async def bounce_stop(user_id: str) -> str:
     for record in await find_artifacts(user_id, "", "send_log", 2000):
         for r in _rows(record["path"]):
             key = (r.get("plan_id"), str(r.get("to") or "").lower())
-            if r.get("status") == "sent" and str(r.get("at") or "") >= s["bounces_cleared_at"]:
+            if emailed(r) and str(r.get("at") or "") >= s["bounces_cleared_at"]:
                 sends.append((str(r.get("at") or ""), key))
             elif r.get("status") == "bounced":
                 bounced.add(key)
@@ -163,23 +170,26 @@ async def bounce_stop(user_id: str) -> str:
     return ""
 
 
-async def daily_stop(user_id: str) -> str:
+CAPS = {"gmail": "daily_cap", "resend": "service_daily_cap"}  # each way out has its own daily limit (prefs "sending")
+
+
+async def daily_stop(user_id: str, service: str = "gmail") -> str:
     """Why no more campaign emails go out for now, or "": the user's campaigns sent daily_cap of them in the last 24 hours
-    (prefs "sending"; 0: no limit). A reply to a person who wrote is sent by the handoff, not here, and is never held."""
+    (prefs "sending"; 0: no limit), or service_daily_cap through a sending service. A reply to a person who wrote is sent by the handoff, not here, and is never held."""
     from datetime import timedelta
 
     from src.agent_runtime import prefs
     from src.configs.datetime_utils import dt
 
-    cap = (await prefs.get(user_id, "sending"))["daily_cap"]
+    cap = (await prefs.get(user_id, "sending"))[CAPS[service]]
     if not cap:
         return ""
     since = (dt.now() - timedelta(hours=24)).isoformat()
-    n = sum(r.get("status") == "sent" and str(r.get("at") or "") >= since
+    n = sum(emailed(r, service) and str(r.get("at") or "") >= since
             for record in await find_artifacts(user_id, "", "send_log", 2000) for r in _rows(record["path"]))
     if n < cap:
         return ""
-    return (f"{n} emails went out in the last 24 hours, the daily limit of {cap} (prefs \"sending\", daily_cap): this one waits "
+    return (f"{n} emails went out in the last 24 hours, the daily limit of {cap} (prefs \"sending\", {CAPS[service]}): this one waits "
             "until a day has passed. Replies to people who wrote still go.")
 
 
@@ -224,6 +234,18 @@ async def settle(chat_id: str, rows: list[dict[str, Any]]) -> None:
     words = await _in_house({email_of(r) for r in todo}) if todo else {}
     for row in todo:
         row["email_status"] = words[email_of(row)]
+
+
+async def check(rows: list[dict[str, Any]]) -> None:
+    """The in-house check for a list the user brought themselves (customers, people who opted in), which no finder checked."""
+    todo = [r for r in rows if not _checked(r) and _status(r) in ("", "unchecked")]
+    emails = sorted({email_of(r) for r in todo} - {""})
+    words: dict[str, str] = {}
+    for i in range(0, len(emails), 50):  # a few lookups at a time: a long list has many domains
+        words |= await _in_house(set(emails[i:i + 50]))
+    for row in todo:
+        if email_of(row):
+            row["email_status"] = words[email_of(row)]
 
 
 async def mark(user_id: str, chat_id: str, rows: list[dict[str, Any]]) -> None:

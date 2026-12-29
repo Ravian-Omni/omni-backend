@@ -10,6 +10,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, Field, TypeAdapter, model_validator
 
+from src.agent_runtime.designs import Designs
 from src.configs.datetime_utils import dt
 from src.database import chat_agenda, load_pref, save_pref
 
@@ -123,6 +124,7 @@ class InboxRules(BaseModel):
     work_end: int = Field(19, ge=1, le=24)
     weekends: bool = False
     dry_run: bool = False  # read and route, but record nothing, open no handoffs and tell no one
+    hubspot: bool = False  # every reply is added to the person's HubSpot record as a note (hubspot.py)
     # The user's partners (addresses or domains): their new mail is read for referrals on each round; empty = nothing read
     partners: list[str] = Field(default_factory=list, max_length=100)
 
@@ -142,6 +144,10 @@ class Sending(BaseModel):
     bounces_cleared_at: str = ""
     # The daily limit: campaign emails sent in the last 24 hours, across every campaign; one more is refused at it. 0: no limit
     daily_cap: int = Field(25, ge=0, le=2000)
+    # Customers and people who opted in may be written to through a sending service instead of the mailbox (delivery.py): the
+    # address on the user's own verified domain it sends from, and its own daily limit
+    service_from: str = Field(default="", pattern=r"^([^@\s]+@[^@\s]+\.[^@\s]+)?$")
+    service_daily_cap: int = Field(100, ge=0, le=100_000)
 
 
 SCHEMAS: dict[str, TypeAdapter] = {
@@ -152,8 +158,9 @@ SCHEMAS: dict[str, TypeAdapter] = {
     "custom_agents": TypeAdapter(Annotated[list[CustomAgent], Field(max_length=30), AfterValidator(_unique)]),
     "orchestrator": TypeAdapter(Orchestrator),
     "sending": TypeAdapter(Sending),
+    "email_designs": TypeAdapter(Designs),
 }
-DEFAULTS: dict[str, Any] = {"memory": {}, "agents": {}, "team": {}, "inbox": {}, "custom_agents": [], "orchestrator": {}, "sending": {}}
+DEFAULTS: dict[str, Any] = {"memory": {}, "agents": {}, "team": {}, "inbox": {}, "custom_agents": [], "orchestrator": {}, "sending": {}, "email_designs": {}}
 _version = 0  # bumped on every save, so open sessions know to pick the change up
 
 

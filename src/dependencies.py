@@ -116,9 +116,10 @@ async def init_managers() -> None:
 
         asyncio.create_task(_prefetch_tools())
 
-        from src.agent_runtime import watcher
+        from src.agent_runtime import schedule, watcher
 
         asyncio.create_task(watcher.run_forever())  # the reply watcher; idle until switched on in Settings
+        asyncio.create_task(schedule.run_forever())  # sends the campaigns users approved to go out on their own
 
         # Restore persisted user profile into settings
         _PROFILE_ATTR_MAP = {

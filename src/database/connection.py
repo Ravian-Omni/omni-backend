@@ -190,6 +190,35 @@ CREATE TABLE IF NOT EXISTS suppressions (
     PRIMARY KEY (user_id, email)
 );
 
+-- A campaign the user approved to go out on its own (agent_runtime/schedule.py), one row per plan. Kept here and not in the
+-- plan, which agents may edit. digest: the messages as they were approved; other messages are never sent on that approval.
+CREATE TABLE IF NOT EXISTS campaign_schedules (
+    plan_id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    settings TEXT NOT NULL,
+    status TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    fails INTEGER NOT NULL DEFAULT 0,
+    wait_until TEXT NOT NULL DEFAULT '',
+    approved_at TEXT NOT NULL
+);
+
+-- A message handed to a mail service and not yet in the send log. One still here after a crash is looked up at the service
+-- before anything is sent again, so nobody gets it twice.
+CREATE TABLE IF NOT EXISTS send_claims (
+    plan_id TEXT NOT NULL,
+    step INTEGER NOT NULL,
+    recipient TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    service TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    claimed_at TEXT NOT NULL,
+    PRIMARY KEY (plan_id, step, recipient)
+);
+
 -- What each paid data call cost: dollars for treg (removed, kept as history), credits for a Data Axle enrichment (the most it can take).
 CREATE TABLE IF NOT EXISTS data_spend (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -450,7 +479,7 @@ async def init_db() -> None:
     # Data made while everyone was "local_user" (local runs, the shared workspace, the Teams and Slack bots) goes to
     # the hosted app's owner: DAXAGENT_OWNER, their Clerk user id or email. Never set it on a local run.
     owner = os.getenv("DAXAGENT_OWNER", "")
-    for table in ("chats", "user_prefs", "feedback", "handoffs", "shared_chats") if owner else ():
+    for table in ("chats", "user_prefs", "feedback", "handoffs", "shared_chats", "campaign_schedules") if owner else ():
         moved = await _db.execute(f"UPDATE OR IGNORE {table} SET user_id = ? WHERE user_id = 'local_user'", (owner,))
         if moved.rowcount:
             logger.info(f"[owner] {moved.rowcount} {table} rows moved from local_user to {owner}")

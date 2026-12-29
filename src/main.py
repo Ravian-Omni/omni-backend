@@ -29,7 +29,7 @@ from src.routers.campaigns import router as campaigns_router
 from src.routers import chat
 from src.routers import settings as settings_router
 from src.routers import auth as auth_router
-from src.routers import track
+from src.routers import email_templates, track
 from src.services import chat_title, obscura
 from src.routers import admin, evals, feedback, handoffs, hands_keys, hands_mcp, mcp, share, slack, software_developer, teams, websocket
 from src.utilities.logging import cleanup_logging, setup_logging
@@ -156,6 +156,9 @@ app.include_router(slack.router, prefix="/slack", tags=["Slack bot"])
 app.include_router(auth_router.router, prefix="/auth", tags=["Sign-in"])
 app.include_router(hands_keys.router, prefix="/settings/hands-keys", tags=["DAX MCP"])
 app.include_router(track.router, prefix="/r", tags=["Click tracking"])
+app.include_router(track.unsubscribe, prefix="/u", tags=["Unsubscribe"])
+app.include_router(email_templates.router, prefix="/email-templates", tags=["Email templates"])
+app.include_router(email_templates.public, prefix="/e", tags=["Email templates"])
 app.mount("/hands", hands_mcp.app())  # Brain_Hands: MCP at /hands/mcp
 
 

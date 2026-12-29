@@ -102,10 +102,10 @@ def test_nothing_is_sent_without_a_url_and_only_a_5xx_is_retried(monkeypatch):
     assert asyncio.run(brain_hands.push_reply("h", "", "hi")) is False and len(seen) == 1  # a 4xx is never retried
 
 
-def test_a_settled_reply_is_pushed_from_record_reply_without_a_handoff_id(monkeypatch):
+def test_a_settled_reply_is_pushed_from_record_reply_without_a_handoff_id(temp_db, monkeypatch):
     seen = server(monkeypatch, 200)
     monkeypatch.setattr(campaign, "record", AsyncMock())
-    ctx = SimpleNamespace(user_id="u")
+    ctx = SimpleNamespace(user_id="u", chat_id="c")
 
     async def scenario():
         row = await campaign.record_reply(ctx, "plan-1", "X@Big.com", "unsubscribe", "suppress", "", "msg-77",
@@ -122,12 +122,12 @@ def test_a_settled_reply_is_pushed_from_record_reply_without_a_handoff_id(monkey
                                                    "campaign_id": "plan-1"}}
 
 
-def test_a_push_that_fails_never_breaks_record_reply(monkeypatch):
+def test_a_push_that_fails_never_breaks_record_reply(temp_db, monkeypatch):
     seen = server(monkeypatch, 500, 500, 500)
     monkeypatch.setattr(campaign, "record", AsyncMock())
 
     async def scenario():
-        row = await campaign.record_reply(SimpleNamespace(user_id="u"), "plan-1", "x@big.com", "out_of_office", "auto_reply", "", "msg-1")
+        row = await campaign.record_reply(SimpleNamespace(user_id="u", chat_id="c"), "plan-1", "x@big.com", "out_of_office", "auto_reply", "", "msg-1")
         await asyncio.gather(*brain_hands._tasks)
         return row
 

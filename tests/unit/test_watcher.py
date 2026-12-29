@@ -101,7 +101,6 @@ def test_a_bounce_holds_the_address_and_hands_the_notice_to_a_person(world, tmp_
         ("mailer-daemon@googlemail.com", "bounce", "Delivery Status Notification (Failure)", "Address not found: a@x.com")]
     rows = json.loads(log.read_text())["rows"]
     assert [(r["to"], r["status"]) for r in rows if r["status"] == "bounced"] == [("a@x.com", "bounced")]
-    watcher.state["running"] = False
     assert asyncio.run(watcher.sweep("u"))["bounces"] == 0 and len(handed) == 1  # held: not checked or handed off again
 
 

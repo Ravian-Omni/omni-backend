@@ -5,6 +5,7 @@ Everything here only warns: a send is never held back by it (the lead and send g
 
 import asyncio
 import time
+from urllib.parse import urlparse
 
 import httpx
 
@@ -89,9 +90,41 @@ async def mailbox(user_id: str) -> str:
 
 
 async def own_domains(user_id: str) -> set[str]:
-    """The domains an email may link to as the user's own: the sending mailbox's and the ones listed in prefs "sending"."""
-    listed = {d.strip().lower().removeprefix("www.") for d in (await prefs.get(user_id, "sending"))["domains"]}
-    return {(await mailbox(user_id)).rsplit("@", 1)[-1].lower(), *listed} - {""}
+    """The domains an email may link to as the user's own: the sending addresses' and the ones listed in prefs "sending"."""
+    sending = await prefs.get(user_id, "sending")
+    listed = {d.strip().lower().removeprefix("www.") for d in (*sending["domains"], sending["service_from"].rsplit("@", 1)[-1])}
+    site = urlparse((await prefs.get(user_id, "email_designs"))["brand"]["website"]).hostname or ""  # the brand's own website
+    return {(await mailbox(user_id)).rsplit("@", 1)[-1].lower(), site.lower().removeprefix("www."), *listed} - {""}
+
+
+async def test_addresses(user_id: str) -> list[str]:
+    """Who a test email may go to: the sending mailbox first, then the user's team (Settings, Team & Inbox)."""
+    team = [m["email"].strip().lower() for m in (await prefs.get(user_id, "team"))["members"] if m["email"].strip()]
+    return list(dict.fromkeys(a for a in ((await mailbox(user_id)).lower(), *team) if a))
+
+
+async def send_test(user_id: str, to: str, subject: str, body: str, is_html: bool, attachments: list[dict] | None = None) -> str:
+    """Send the user a test of an email and return where it went. The click is the approval, so it goes only to the user, their
+    team or their own company's domain; it is not logged as a campaign send and its links are not tracked.
+    Raises ValueError for another address, RuntimeError when Gmail is not connected or refuses."""
+    from src.agent_runtime import delivery
+
+    own = await test_addresses(user_id)
+    to = to.strip().lower() or (own[0] if own else "")
+    if not to:
+        raise RuntimeError("Gmail is not connected. Connect it in Settings, Connections, then try again.")
+    company = (await mailbox(user_id)).rsplit("@", 1)[-1].lower()
+    if to not in own and (company in FREE_MAIL or not company or to.rsplit("@", 1)[-1] != company):
+        raise ValueError(f"A test goes only to you or your team: add {to} in Settings, Team & Inbox first")
+    args = {"recipient_email": to, "subject": f"[Test] {subject}".strip(), "body": body, "is_html": is_html, "user_id": "me"}
+    if alias := (await prefs.get(user_id, "sending"))["mailbox"]:
+        args["from_email"] = alias
+    if attachments:
+        args["attachment"] = attachments
+    result = await delivery.gmail(user_id, "GMAIL_SEND_EMAIL", args)
+    if not (result or {}).get("successful", True):
+        raise RuntimeError(f"Gmail did not send it: {(result or {}).get('error')}")
+    return to
 
 
 async def warnings(user_id: str) -> list[str]:

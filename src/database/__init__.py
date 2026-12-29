@@ -456,6 +456,14 @@ async def record_click(token: str) -> int:
     return cursor.lastrowid
 
 
+async def clicks_of(plan_id: str) -> dict[tuple[str, int], tuple[int, str]]:
+    """The clicks on a campaign's links: {(recipient, step): (how many, the last one)}."""
+    cursor = await (await get_db()).execute(
+        "SELECT l.recipient, l.step, COUNT(*), MAX(c.clicked_at) FROM link_clicks c JOIN tracked_links l ON l.token = c.token "
+        "WHERE l.plan_id = ? GROUP BY l.recipient, l.step", (plan_id,))
+    return {(r[0], int(r[1] or 1)): (r[2], r[3]) for r in await cursor.fetchall()}
+
+
 async def mark_run(chat_id: str, task: str, files: list | None) -> None:
     """A run began on this chat in this process. A run that resumes keeps the request it began with."""
     db = await get_db()
@@ -660,6 +668,70 @@ async def suppress_email(user_id: str, email: str, reason: str) -> None:
 async def list_suppressed(user_id: str) -> set[str]:
     cursor = await (await get_db()).execute("SELECT email FROM suppressions WHERE user_id = ?", (user_id,))
     return {r[0] for r in await cursor.fetchall()}
+
+
+SCHEDULE = ("plan_id", "chat_id", "user_id", "settings", "status", "digest", "note", "fails", "wait_until", "approved_at")
+CLAIM = ("plan_id", "step", "recipient", "chat_id", "user_id", "service", "subject", "claimed_at")
+
+
+async def save_schedule(row: dict) -> None:
+    """A campaign's schedule, as the user approved it; approving again replaces it."""
+    db = await get_db()
+    await db.execute(f"INSERT OR REPLACE INTO campaign_schedules ({', '.join(SCHEDULE)}) VALUES ({', '.join('?' * len(SCHEDULE))})",  # nosec B608
+                     tuple(json.dumps(row[k]) if k == "settings" else row[k] for k in SCHEDULE))
+    await db.commit()
+
+
+async def list_schedules(**where: str) -> list[dict]:
+    """The schedules matching every given column (plan_id, user_id, status), oldest approval first."""
+    if unknown := where.keys() - set(SCHEDULE):
+        raise ValueError(f"No such column: {unknown}")
+    cursor = await (await get_db()).execute(
+        f"SELECT {', '.join(SCHEDULE)} FROM campaign_schedules WHERE {' AND '.join(f'{k} = ?' for k in where) or '1'} ORDER BY approved_at",  # nosec B608
+        tuple(where.values()))
+    return [{**row, "settings": json.loads(row["settings"])} for row in (dict(zip(SCHEDULE, r)) for r in await cursor.fetchall())]
+
+
+async def get_schedule(plan_id: str) -> dict | None:
+    return next(iter(await list_schedules(plan_id=plan_id)), None)
+
+
+async def set_schedule(plan_id: str, only_if: str = "", **fields: Any) -> bool:
+    """Change a schedule's status, note, fails or wait_until; only_if: only while it has that status. True when it changed."""
+    if unknown := fields.keys() - {"status", "note", "fails", "wait_until"}:
+        raise ValueError(f"Not set here: {unknown}")
+    db = await get_db()
+    cursor = await db.execute(
+        f"UPDATE campaign_schedules SET {', '.join(f'{k} = ?' for k in fields)} WHERE plan_id = ?" + (" AND status = ?" if only_if else ""),  # nosec B608
+        (*fields.values(), plan_id, *([only_if] if only_if else [])))
+    await db.commit()
+    return cursor.rowcount > 0
+
+
+async def claim_send(row: dict) -> bool:
+    """Take one person's step before it is handed to the mail service; False when it is taken already."""
+    db = await get_db()
+    cursor = await db.execute(f"INSERT OR IGNORE INTO send_claims ({', '.join(CLAIM)}) VALUES ({', '.join('?' * len(CLAIM))})",  # nosec B608
+                              tuple(dt.now_iso() if k == "claimed_at" else row[k] for k in CLAIM))
+    await db.commit()
+    return cursor.rowcount > 0
+
+
+async def drop_claim(plan_id: str, step: int, recipient: str) -> None:
+    db = await get_db()
+    await db.execute("DELETE FROM send_claims WHERE plan_id = ? AND step = ? AND recipient = ?", (plan_id, step, recipient))
+    await db.commit()
+
+
+async def list_claims() -> list[dict]:
+    cursor = await (await get_db()).execute(f"SELECT {', '.join(CLAIM)} FROM send_claims ORDER BY claimed_at")  # nosec B608
+    return [dict(zip(CLAIM, r)) for r in await cursor.fetchall()]
+
+
+async def users_with_pref(key: str) -> list[str]:
+    """Everyone who has stored this preference."""
+    cursor = await (await get_db()).execute("SELECT user_id FROM user_prefs WHERE key = ? ORDER BY user_id", (key,))
+    return [r[0] for r in await cursor.fetchall()]
 
 
 async def list_open_decisions() -> list[dict]:
@@ -1022,17 +1094,19 @@ async def chat_collection(chat_id: str) -> str | None:
     return row[0] if row else None
 
 
-async def save_handoff(h: dict) -> dict:
-    """Open a handoff, or reopen the thread's existing one with the new reply (it keeps its id)."""
+async def save_handoff(h: dict, keep_open: bool = False) -> dict:
+    """Open a handoff, or reopen the thread's existing one with the new reply (it keeps its id). status "done" keeps a reply
+    nobody has to answer, for the Replies page; keep_open: it does not take the place of one still waiting for an answer."""
     db = await get_db()
-    now = dt.now_iso()
+    now, status = dt.now_iso(), h.get("status") or "open"
     await db.execute(
         "INSERT INTO handoffs (id, user_id, chat_id, plan_id, contact, thread_id, owner, route, subject, reply, read, draft, "
-        "status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?) "
+        "status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT (chat_id, contact, thread_id) DO UPDATE SET owner = excluded.owner, route = excluded.route, "
-        "reply = excluded.reply, read = excluded.read, draft = excluded.draft, status = 'open', updated_at = excluded.updated_at",
+        "reply = excluded.reply, read = excluded.read, draft = excluded.draft, status = excluded.status, updated_at = excluded.updated_at"
+        + (" WHERE handoffs.status NOT IN ('open', 'claimed')" if keep_open else ""),
         (h["id"], h["user_id"], h["chat_id"], h.get("plan_id", ""), h["contact"], h.get("thread_id", ""), h.get("owner", ""),
-         h["route"], h.get("subject", ""), h["reply"], json.dumps(h.get("read") or {}), h.get("draft", ""), now, now),
+         h["route"], h.get("subject", ""), h["reply"], json.dumps(h.get("read") or {}), h.get("draft", ""), status, now, now),
     )
     await db.commit()
     cursor = await db.execute(
@@ -1066,14 +1140,22 @@ async def list_handoffs(user_id: str, status: str | None = None, chat_id: str | 
 
 
 async def update_handoff(handoff_id: str, **fields: Any) -> dict | None:
-    """Change owner, draft or status; returns the updated handoff (None if it does not exist)."""
-    allowed = {k: v for k, v in fields.items() if k in ("owner", "draft", "status") and v is not None}
+    """Change owner, draft, status, route or read; returns the updated handoff (None if it does not exist)."""
+    allowed = {k: json.dumps(v) if k == "read" else v for k, v in fields.items() if k in ("owner", "draft", "status", "route", "read") and v is not None}
     if allowed:
         db = await get_db()
         sets = ", ".join(f"{k} = ?" for k in allowed)
         await db.execute(f"UPDATE handoffs SET {sets}, updated_at = ? WHERE id = ?", (*allowed.values(), dt.now_iso(), handoff_id))
         await db.commit()
     return await get_handoff(handoff_id)
+
+
+async def due_snoozes(today: str) -> list[dict]:
+    """Everyone's replies put away until a day that has come (read.snooze_until, YYYY-MM-DD)."""
+    cursor = await (await get_db()).execute(
+        f"SELECT {', '.join(_HANDOFF_COLUMNS)} FROM handoffs WHERE route = 'snooze' AND status = 'done' "  # nosec B608
+        "AND json_extract(read, '$.snooze_until') <= ? ORDER BY updated_at", (today,))
+    return [_handoff(r) for r in await cursor.fetchall()]
 
 
 async def get_geocode(place: str) -> dict | None:
@@ -1220,6 +1302,8 @@ __all__ = [
     "save_link",
     "get_link",
     "record_click",
+    "clicks_of",
+    "due_snoozes",
     "mark_run",
     "unmark_run",
     "list_marked_runs",

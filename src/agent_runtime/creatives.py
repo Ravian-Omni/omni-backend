@@ -83,9 +83,11 @@ def footer(brief: dict[str, Any]) -> str:
     return "\n".join(str(v) for v in lines if v)
 
 
-def message(step: dict[str, Any], row: dict[str, Any], brief: dict[str, Any], assets: dict[str, dict] | None = None) -> dict[str, Any]:
+def message(step: dict[str, Any], row: dict[str, Any], brief: dict[str, Any], assets: dict[str, dict] | None = None,
+            saved: dict[str, Any] | None = None) -> dict[str, Any]:
     """One finished message (subject, body with footer) plus lint issues. assets: the campaign's creatives by id,
-    to check the step's attachments and inline image."""
+    to check the step's attachments and inline image. saved: the user's email designs (prefs "email_designs"), to check
+    the step's template."""
     subject, subject_issues = render(step.get("subject") or "", row, brief)
     body, body_issues = render(step.get("body") or "", row, brief)
     issues = subject_issues + body_issues
@@ -94,6 +96,15 @@ def message(step: dict[str, Any], row: dict[str, Any], brief: dict[str, Any], as
 
         issues += lint(step, assets)
     channel = step.get("channel") or "email"
+    template_id, design = str(step.get("template_id") or "") if channel == "email" else "", ""
+    if channel == "email":
+        from src.agent_runtime import designs
+
+        if not template_id:
+            body = designs.plain(body)  # no design: a [link](https://...) reads as words
+        elif saved is not None:
+            design, design_issues = designs.check(saved, template_id, row, brief)
+            issues += design_issues
     # a step written for one recipient names them (Campaign Builder puts a public route there when the list has no email)
     to = str(step.get("recipient_email") or "").strip() or field(row, "email")
     if channel == "email" and int(step.get("step") or 1) == 1:  # the copy as written, before the footer (its opt-out may be a link)
@@ -111,12 +122,17 @@ def message(step: dict[str, Any], row: dict[str, Any], brief: dict[str, Any], as
             issues.append("footer incomplete")
         if len(LINK.findall(body)) > 1:
             issues.append("more than one link")
-    if len(body.split()) > MAX_WORDS:
+    if channel == "direct_mail":
+        from src.agent_runtime import postcards
+
+        issues += postcards.problems(step, subject, body, row, assets)
+    elif len(body.split()) > MAX_WORDS:
         issues.append(f"over {MAX_WORDS} words")
     return {
         "step": step.get("step"), "role": step.get("role"), "channel": channel, "segment": step.get("segment"),
         "to": to, "phone": field(row, "phone"), "subject": subject, "body": body,
         "attachments": list(step.get("attachments") or []), "inline_image": step.get("inline_image") or "",
+        "template_id": template_id, "design": design,
         "issues": sorted(set(issues)),
     }
 
@@ -138,4 +154,4 @@ def steps_for(plan: dict[str, Any], row: dict[str, Any]) -> list[dict[str, Any]]
 
 def blocking(issues: list[str]) -> list[str]:
     """Issues that must stop a send (style warnings such as length do not)."""
-    return [i for i in issues if i.startswith(("no email", "masked", "empty", "unknown token", "footer incomplete", "missing attachment", "inline image"))]
+    return [i for i in issues if i.startswith(("no email", "masked", "empty", "unknown token", "footer incomplete", "missing attachment", "inline image", "design:", "postcard:"))]

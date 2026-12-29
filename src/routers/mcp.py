@@ -648,19 +648,20 @@ async def sync_composio_servers() -> dict[str, list[str]]:
     A connection made or renewed in Composio then reaches chat mode and becomes a task-mode
     specialist without a manual "Add from Composio". A server bound to an older auth config
     (whose connection expired) is re-pointed in place, keeping its name and settings. Apps the
-    user removed, apps inside a multi-app server, and API-key connections are left alone.
+    user removed, apps inside a multi-app server, API-key connections and the campaign senders are left alone.
     """
     import asyncio
 
     import httpx
 
+    from src.agent_runtime.delivery import API as SENDERS  # campaigns go out through these; an agent sending there would skip the lead gate
     from src.database import load_mcp_server_flags
 
     client, api_key = _composio_client()
     conns = await asyncio.to_thread(client.connected_accounts.list, user_ids=[COMPOSIO_MCP_USER])
     active: dict[str, set[str]] = {}
     for c in conns.items:
-        if c.status == "ACTIVE" and str(getattr(c.auth_config, "auth_scheme", "")).upper().startswith("OAUTH"):
+        if c.status == "ACTIVE" and str(getattr(c.auth_config, "auth_scheme", "")).upper().startswith("OAUTH") and c.toolkit.slug not in SENDERS:
             active.setdefault(c.toolkit.slug, set()).add(c.auth_config.id)
     async with httpx.AsyncClient(timeout=20) as http:
         r = await http.get("https://backend.composio.dev/api/v3/mcp/servers", headers={"x-api-key": api_key}, params={"limit": 100})

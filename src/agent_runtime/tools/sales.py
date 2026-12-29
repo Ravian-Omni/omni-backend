@@ -8,19 +8,20 @@ from typing import Any
 
 from loguru import logger
 
-from src.agent_runtime import clicks, crm, leads, prefs, sender, sic
+from src.agent_runtime import clicks, creatives, crm, delivery, designs, leads, prefs, sender, sic
 from src.agent_runtime.tools import artifacts
 from src.agent_runtime.tools.context import ToolContext
 from src.agent_runtime.tools.context import server_of as _server_of
-from src.database import list_suppressed
+from src.database import get_schedule, list_suppressed
 
 
 def _text(payload: Any) -> dict:
     return {"content": [{"type": "text", "text": payload if isinstance(payload, str) else json.dumps(payload, default=str)}]}
 
 
-def _error(msg: str) -> dict:
-    return {"content": [{"type": "text", "text": msg}], "is_error": True}
+def _error(msg: str, kind: str = "refused") -> dict:
+    """kind is read by the scheduler (schedule.py), never by an agent: refused, waits (the daily limit) or failed (the mail service)."""
+    return {"content": [{"type": "text", "text": msg}], "is_error": True, "kind": kind}
 
 
 async def _credit_balance(server: str) -> int | None:
@@ -170,8 +171,10 @@ def build(ctx: ToolContext):
                 ready = []
             first = next((m for m in ready if m["to"].lower() == recipients[0].strip().lower()), None)
             if first:
-                args = {**args, "subject": first["subject"], "body_preview": first["body"]}
-            copy = frozenset((m["to"].lower(), m["subject"], m["body"]) for m in ready if m["to"].lower() in recips) or copy
+                look = f"Email design: {first['design']}" if first["design"] else ""
+                args = {**args, "subject": first["subject"], "body_preview": designs.plain(first["body"]),
+                        "reason": " · ".join(v for v in (args.get("reason"), look) if v)}
+            copy = frozenset((m["to"].lower(), m["subject"], m["body"], m["design"]) for m in ready if m["to"].lower() in recips) or copy
         tool_name = "gmail_create_draft" if args.get("draft_only") else "gmail_send_email"
         batch = (tool_name, recips, copy)
         warnings = await sender.warnings(ctx.user_id)
@@ -293,7 +296,9 @@ def build(ctx: ToolContext):
         return _text(result if isinstance(result, dict | list | str) else str(result))
 
     async def _send(slug: str, arguments: dict, args: dict, status: str) -> dict:
-        """Run a send or draft; with plan_id, log it to the campaign's send log as it happens."""
+        """Run a send or draft; with plan_id, log it to the campaign's send log as it happens. ctx.via, set only by the
+        scheduler (schedule.py), is the service the email goes out through: {service, ...}; Gmail without it."""
+        via = getattr(ctx, "via", None) or {"service": "gmail"}
         if args.get("plan_id"):
             from src.agent_runtime.tools.campaign import own_plan
 
@@ -301,14 +306,20 @@ def build(ctx: ToolContext):
                 await own_plan(ctx, args["plan_id"])  # before anything goes out: the send log lives with the plan
             except FileNotFoundError as e:
                 return _error(str(e))
+            if status == "sent" and not getattr(ctx, "via", None) and ((await get_schedule(args["plan_id"])) or {}).get("status") == "active":
+                return _error("Not sent: this campaign sends itself, on the schedule the user approved (campaign page, Schedule). There is nothing "
+                              "to send here; to send by hand, the user pauses the schedule first.")
         problems = []
         if status == "sent":  # the email as written, before clicks.rewrite puts our redirect on its links
-            text = f"{args.get('subject', '')}\n{args['body']}"
+            copy = designs.plain(args["body"])
+            text = f"{args.get('subject', '')}\n{copy}"
             own = await sender.own_domains(ctx.user_id) if leads.LINK.search(text) or leads.EMAIL.search(text) else None  # no link: nothing to look up
             to_all = [args["to"], *(args.get("cc") or []), *(args.get("bcc") or [])]
             # a shared inbox goes only where the lead gate passed it in this chat; the lookup is skipped when none is written to
             resort = await leads.passed_shared(ctx.chat_id) if any(leads.is_shared(t.strip().lower()) for t in to_all) else frozenset()
-            problems = leads.send_problems(to_all, args.get("subject", ""), args["body"], await list_suppressed(ctx.user_id), own, resort)
+            problems = leads.send_problems(to_all, args.get("subject", ""), copy, await list_suppressed(ctx.user_id), own, resort)
+            if d := args.get("design"):  # the template's own words; its links are the user's, set by hand in Settings
+                problems += leads.send_problems([], "", creatives.render(designs.words(d["template"], d["brand"]), d["row"], d["brief"])[0], set())
             if not args.get("thread_id") and (args.get("step") or 1) <= 1 and (stop := await leads.bounce_stop(ctx.user_id)):
                 problems.append(stop)  # first emails only: follow-ups and replies to people who wrote still go
         if problems:
@@ -318,25 +329,31 @@ def build(ctx: ToolContext):
 
                 await record(ctx, args["plan_id"], {"to": args["to"].lower(), "step": args.get("step"), "status": "blocked", "reason": reason})
             return _error(f"Not sent: {reason}. No approval overrides this: fix the plan or leave the recipient out.")
-        if status == "sent" and (stop := await leads.daily_stop(ctx.user_id)):  # nothing wrong with the email: it waits
-            return _error(f"Not sent: {stop}")
+        if status == "sent" and (stop := await leads.daily_stop(ctx.user_id, via["service"])):  # nothing wrong with the email: it waits
+            return _error(f"Not sent: {stop}", "waits")
         if status == "sent":
             key = "message_body" if "message_body" in arguments else "body"
             arguments[key] = await clicks.rewrite(arguments[key], bool(arguments.get("is_html")), args["to"], args.get("plan_id", ""), args.get("step"), args.get("subject", ""))
         try:
-            result = await gmail_call(ctx.user_id, slug, arguments)
+            result = (await delivery.gmail(ctx.user_id, slug, arguments) if via["service"] == "gmail"
+                      else await delivery.send_email(ctx.user_id, arguments, args, via))
         except RuntimeError as e:
-            return _error(str(e))
+            return _error(str(e), "failed")
+        if isinstance(result, dict) and result.get("refused"):
+            return _error(f"Not sent: {result['error']}")
         if args.get("plan_id") and isinstance(result, dict) and result.get("successful"):
             from src.agent_runtime.tools.campaign import record
 
             data = result.get("data") or {}
-            thread = (data.get("response_data") or data).get("threadId") or args.get("thread_id")
-            await record(ctx, args["plan_id"], {"to": args["to"].lower(), "step": args.get("step"), "status": status, "thread_id": thread})
+            data = data.get("response_data") or data
+            await record(ctx, args["plan_id"], {
+                "to": args["to"].lower(), "step": args.get("step"), "status": status, "thread_id": data.get("threadId") or args.get("thread_id"),
+                **({"service": via["service"], "mail_id": data.get("id"), "subject": args.get("subject", "")} if status == "sent" else {})})
             if status == "sent":  # the CRM's record of it, keyed on the Gmail message so a repeat adds nothing
-                key = (data.get("response_data") or data).get("id") or f"{args['plan_id']}:{args.get('step')}:{args['to'].lower()}"
-                crm.later(lambda: crm.activity(args["to"], "email_sent", f"{args.get('subject', '')}\n\n{arguments.get('body') or arguments.get('message_body') or ''}", str(key)))
-        return _text(result if isinstance(result, dict | list | str) else str(result))
+                key = data.get("id") or f"{args['plan_id']}:{args.get('step')}:{args['to'].lower()}"
+                crm.later(lambda: crm.activity(args["to"], "email_sent", f"{args.get('subject', '')}\n\n{designs.plain(args['body'])}", str(key)))
+        ok = isinstance(result, dict) and result.get("successful", True)
+        return {**_text(result if isinstance(result, dict | list | str) else str(result)), "kind": "sent" if ok else "failed"}
 
     CAMPAIGN_FIELDS = {
         "plan_id": {"type": "string", "description": "From render_campaign; logs the send to the campaign's send log"},
@@ -345,8 +362,14 @@ def build(ctx: ToolContext):
         "inline_image": {"type": "string", "description": "Creative id from render_campaign, shown inside the email"},
     }
 
+    async def _designed(args: dict) -> dict:
+        """The arguments with the step's email template, when its plan gives it one."""
+        from src.agent_runtime.tools.campaign import design_for
+
+        return {**args, "design": await design_for(ctx, args["plan_id"], args.get("step"), args["to"]) if args.get("plan_id") else None}
+
     async def _with_creatives(args: dict, arguments: dict, slug: str, body_key: str) -> dict | str:
-        """Attach the campaign's creatives and show its inline image; returns the arguments, or what is wrong."""
+        """Put the email in its template, attach the campaign's creatives and show its inline image; returns the arguments, or what is wrong."""
         import os
 
         from src.agent_runtime import assets
@@ -356,19 +379,28 @@ def build(ctx: ToolContext):
             c = await get_creative(creative_id)
             return c if c and c["chat_id"] == ctx.chat_id and os.path.exists(c["path"]) else None
 
+        picture = None
         if args.get("inline_image"):
             c = await mine(args["inline_image"])
             problems = assets.lint({"inline_image": args["inline_image"]}, {c["id"]: c} if c else {})
             if problems:
                 return problems[0]
-            arguments[body_key] = assets.html_body(arguments[body_key], c["url"], c["name"])
+            picture = {"url": c["url"], "alt": c["name"]}
+        if d := args.get("design"):
+            if d["problems"]:
+                return "; ".join(d["problems"])
+            arguments[body_key] = designs.render(d["template"], d["brand"], args["body"], d["row"], d["brief"], clicks.base(), picture)
+        elif picture:
+            arguments[body_key] = assets.html_body(arguments[body_key], picture["url"], picture["alt"])
+        if picture or args.get("design"):
             arguments["is_html"] = True
         files = []
         for creative_id in args.get("attachments") or []:
             c = await mine(creative_id)
             if not c:
                 return f"missing attachment {creative_id}"
-            files.append(await composio_upload(c["path"], slug, "gmail"))
+            ours = (getattr(ctx, "via", None) or {}).get("service", "gmail") != "gmail" or delivery.EMBEDDED.search(arguments[body_key])
+            files.append(delivery.file(c["path"], c["name"]) if ours else await composio_upload(c["path"], slug, "gmail"))
         if files:
             arguments["attachment"] = files
         return arguments
@@ -390,6 +422,7 @@ def build(ctx: ToolContext):
         },
     )
     async def gmail_send_email(args: dict) -> dict:
+        args = await _designed(args)
         if args.get("thread_id"):
             slug, body_key, arguments = "GMAIL_REPLY_TO_THREAD", "message_body", {
                 "thread_id": args["thread_id"], "recipient_email": args["to"], "message_body": args["body"],
@@ -415,6 +448,7 @@ def build(ctx: ToolContext):
         {"type": "object", "properties": {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}, "is_html": {"type": "boolean"}, **CAMPAIGN_FIELDS}, "required": ["to", "subject", "body"]},
     )
     async def gmail_create_draft(args: dict) -> dict:
+        args = await _designed(args)
         arguments = {"recipient_email": args["to"], "subject": args["subject"], "body": args["body"], "user_id": "me", "is_html": bool(args.get("is_html"))}
         arguments = await _with_creatives(args, arguments, "GMAIL_CREATE_EMAIL_DRAFT", "body")
         return _error(f"Not drafted: {arguments}") if isinstance(arguments, str) else await _send("GMAIL_CREATE_EMAIL_DRAFT", arguments, args, "drafted")
