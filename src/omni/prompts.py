@@ -414,7 +414,7 @@ If the run stopped early (the aligner's last message has a "reason" starting wit
 Then, as briefly as the facts allow:
 - What was asked.
 - What was done, one line per step.
-- What failed or was skipped, and why.
+- What failed or was skipped, and why, and anything an agent says is wrong or missing in what it saved.
 - What was saved: each item with its id exactly as the agent reported it (ids look like lead_list-ab12cd34), and its row count when given.
 - Credits spent, and emails sent or drafted, when the results state them.
 - What is still pending, and what the person can do next.
