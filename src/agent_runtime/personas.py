@@ -136,11 +136,11 @@ _register(Persona(
 _register(Persona(
     name="contact_enricher",
     display_name="Contact Enricher",
-    tagline="Reveals full contact details, with your approval of the credits",
+    tagline="Reveals full contact details with your approval of the credits, and finds missing emails on company websites",
     description=prompts.CONTACT_ENRICHER_DESCRIPTION,
     system_prompt=prompts.CONTACT_ENRICHER,
     builtin_tools=["Read"],
-    daxagent_tools=["request_spend_approval", "review_with_user", *COMMON_TOOLS],
+    daxagent_tools=["request_spend_approval", "find_contacts_on_web", "review_with_user", *COMMON_TOOLS],
     remote_mcp=True,
 ))
 

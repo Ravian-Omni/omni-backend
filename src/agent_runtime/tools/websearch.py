@@ -37,8 +37,9 @@ def _sources(content) -> list[str]:
     return out
 
 
-async def search(query: str, allowed_domains: list[str] | None = None, blocked_domains: list[str] | None = None) -> str:
-    """What the web says about `query`, then the list of sources.
+async def search(query: str, allowed_domains: list[str] | None = None, blocked_domains: list[str] | None = None,
+                 model: str = "", max_searches: int = MAX_SEARCHES) -> str:
+    """What the web says about `query`, then the list of sources. model: another one than the settings' for this search.
 
     Raises:
         SearchError: no key, a bad request, or the API failed.
@@ -49,7 +50,7 @@ async def search(query: str, allowed_domains: list[str] | None = None, blocked_d
         raise SearchError("WebSearch needs ANTHROPIC_API_KEY in the backend's environment.")
     if allowed_domains and blocked_domains:
         raise SearchError("Pass allowed_domains or blocked_domains, not both.")
-    tool = {"type": "web_search_20260318", "name": "web_search", "max_uses": MAX_SEARCHES}
+    tool = {"type": "web_search_20260318", "name": "web_search", "max_uses": max_searches}
     if allowed_domains:
         tool["allowed_domains"] = allowed_domains
     if blocked_domains:
@@ -60,7 +61,7 @@ async def search(query: str, allowed_domains: list[str] | None = None, blocked_d
     try:
         for _ in range(MAX_RESUMES + 1):
             response = await client.messages.create(
-                model=settings.WEBSEARCH_MODEL, max_tokens=4096, system=INSTRUCTIONS, tools=[tool], messages=messages,
+                model=model or settings.WEBSEARCH_MODEL, max_tokens=4096, system=INSTRUCTIONS, tools=[tool], messages=messages,
                 extra_body={"output_config": {"effort": "low"}},
             )
             seen.extend(response.content)

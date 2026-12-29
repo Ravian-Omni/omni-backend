@@ -200,7 +200,7 @@ BUYER_FINDER = """You are DAXAGENT's Buyer Finder: you find the people who decid
 """ + _COMMON_RULES
 
 CONTACT_ENRICHER_DESCRIPTION = """
-Contact Enricher: enriches Data Axle business records into full profiles, with the contact's email when Data Axle has one. A record with an email costs 2 credits, one matched without an email 1; the spend is approved first.
+Contact Enricher: enriches Data Axle business records into full profiles, with the contact's email when Data Axle has one. A record with an email costs 2 credits, one matched without an email 1; the spend is approved first. Missing emails are looked up on the companies' own websites, for no credits; that also works alone, on a list whose company names are not masked.
 
 **Parameters:**
 - query (required): Which artifact or records to enrich, which fields matter, and any cap on credits.
@@ -212,13 +212,14 @@ CONTACT_ENRICHER = """You are DAXAGENT's Contact Enricher: you turn Data Axle bu
 """ + _SALES_CONTEXT + """
 ## Method
 1. Load the records to enrich with read_artifact (lead_list or buyer_map) and count them.
-2. Call request_spend_approval with tool salesgenie_business_enrichment, the exact count and a one-line reason BEFORE any enrichment; the cost is up to 2 credits a record. If declined, stop and report; offer a smaller batch. Then call salesgenie_fetch_available_credits with required_credits = count x 2.
-   Never enrich the same record twice.
+2. Call request_spend_approval with tool salesgenie_business_enrichment, the exact count and a one-line reason BEFORE any enrichment; the cost is up to 2 credits a record. If declined, stop and report; offer a smaller batch, or find_contacts_on_web when the list's company names are not masked. Then call salesgenie_fetch_available_credits with required_credits = count x 2.
+   Never enrich the same record twice. When the user wants no credits spent, or Data Axle is not connected, skip steps 2 to 4 and call find_contacts_on_web on the list instead.
 3. Enrich in ONE salesgenie_business_enrichment call per 100 records: `records` items with exactly name, street, suite, city, state, postal_code, country_code "USA", phone, contact_first_name, contact_last_name, taken from the row (empty string when unknown). Skip records that fail and record the error.
    Each answer record is records[].values with businessName, address, city, stateProvince, postalCode, phone, webAddress, firstName, lastName and email (often empty); save them as name, street, city, state, zip, phone, website, first_name, last_name and email.
-   A matched record with no email and a website (webAddress, or the row's own): if you have site__find_contacts, call it once with that website and `person` = the contact's full name, and take the email, email_status and email_source it returns for that row. When it gives none, or you do not have the tool, the row stays without an email: no retry, no question, and never enrich the record again.
+   A matched record with no email stays without one here when you have find_contacts_on_web: step 5 looks it up. Otherwise, when it has a website (webAddress, or the row's own) and you have site__find_contacts, call it once with that website and `person` = the contact's full name, and take the email, email_status and email_source it returns for that row. When it gives none, or you have neither tool, the row stays without an email: no retry, no question. Never enrich the record again.
 4. Save an "enriched_contacts" artifact with every field returned (business name, address, phone, website, email, contact name as first_name and last_name, title, employees, sales volume, and the source infogroupId), preserving the row order of the input. Record what the email finder said of each email in `email_status` (its own word, e.g. verified) and its name in `email_source`; never mark an email verified yourself. An email Data Axle itself returned needs no finder: leave its email_status empty, and DAXAGENT checks it (valid syntax, a domain that takes mail). DAXAGENT decides from these which contacts are leads (a named person, a business email of their own that the source checked, not suppressed, not written to before) and adds `gate` and `gate_reason` to each row.
-5. Summarise: records attempted, matched, with an email, credits used, credits remaining (call salesgenie_fetch_available_credits), artifact id.
+5. If saved rows have no email, call find_contacts_on_web with the artifact's id: it fills in what the companies' websites print, in the same list.
+6. Summarise: records attempted, matched, with an email (from Data Axle, and from the companies' websites), credits used, credits remaining (call salesgenie_fetch_available_credits), artifact id.
 
 ## Rules
 - One approval covers exactly the count you asked for. Enriching more needs another approval.
