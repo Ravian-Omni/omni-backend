@@ -99,7 +99,8 @@ def test_an_address_at_another_domain_counts_only_when_that_domain_carries_the_c
     assert look([ANA])[0][0]["email"] == "office@acmeplumbing.com"
 
 
-@pytest.mark.parametrize("printed, email", [("[Ana](mailto:%20asilva@acme.com)", "asilva@acme.com"), ("_info@acme.com_", "info@acme.com"), ("mailto:Info%40Acme.com?subject=Hi", "info@acme.com")])
+@pytest.mark.parametrize("printed, email", [("[Ana](mailto:%20asilva@acme.com)", "asilva@acme.com"), ("_info@acme.com_", "info@acme.com"), ("mailto:Info%40Acme.com?subject=Hi", "info@acme.com"),
+                                            ("Austin, TX info@acme.comAcme Visit us", "info@acme.com")])
 def test_an_address_is_taken_clean_out_of_links_and_markdown(web, printed, email):
     web.pages = {"https://acme.com": printed}
     assert look([ANA])[0][0]["email"] == email
@@ -122,6 +123,16 @@ def test_a_website_found_by_search_counts_only_when_it_proves_to_be_the_companys
     assert look([row])[0][0]["email"] == "info@acmeplumbing.com"  # so do its name and city
     web.pages["https://acmeplumbing.com"] = "Acme Plumbing. info@acmeplumbing.com"
     assert look([row])[0][0] == {"web_lookup": "no website that is surely theirs"} and web.ask.await_count == 1  # nothing proves it: the web search is asked too
+
+
+def test_a_website_both_searches_name_needs_only_the_companys_city_on_it(web):
+    row, none = {"company": "Acme Craft Brewery", "city": "Austin"}, {"web_lookup": "no website that is surely theirs"}
+    web.finds, web.pages = {"Acme Craft Brewery": ["https://acmebrewery.com"]}, {"https://acmebrewery.com": "Acme Beer, Austin. info@acmebrewery.com"}
+    assert look([row])[0][0] == none  # it prints a shorter name, and one search alone may be wrong
+    web.ask.return_value = "acmebrewery.com"
+    assert look([row])[0][0]["email"] == "info@acmebrewery.com"
+    web.pages = {"https://acmebrewery.com": "Acme Beer, Boston. info@acmebrewery.com"}
+    assert look([row])[0][0] == none  # a namesake elsewhere
 
 
 def test_a_website_keenable_misses_is_asked_of_the_web_search_on_haiku_and_proved_the_same_way(web):
@@ -217,9 +228,9 @@ def test_a_web_search_that_fails_leaves_only_the_rows_that_needed_it(web):
 
 
 # ---- the tool: a saved list in, the same list with its emails out -------------
-def run(ctx, artifact_id):
+def run(ctx, artifact_id="", **args):
     [tool] = web_contacts.build(ctx)
-    return asyncio.run(tool.handler({"artifact_id": artifact_id}))
+    return asyncio.run(tool.handler({"artifact_id": artifact_id, **args}))
 
 
 def saved(record):
@@ -249,6 +260,30 @@ def test_any_other_list_comes_back_as_a_new_enriched_list_and_stays_as_it_was(ct
     out = json.loads(run(ctx, record["id"])["content"][0]["text"])
     assert out["artifact_id"].startswith("enriched_contacts-") and out["found"] == 1
     assert "email" not in saved(record["path"])["rows"][0]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "cp1252"])  # as Excel saves a CSV: with a mark in front, or in Windows' own letters
+def test_a_csv_the_user_attached_is_read_by_code_and_saved_as_one_list(ctx, web, tmp_path, encoding):
+    ctx.chat_dir = ctx.working_directory = ctx.file_location = str(tmp_path)
+    web.finds, web.pages = {"Acme Plumbing": ["https://acmeplumbing.com"]}, {"https://acmeplumbing.com": "Acme Plumbing, Austin. info@acmeplumbing.com"}
+    (tmp_path / "mine.csv").write_bytes("Company Name,City,Phone Number,Owner\r\nAcme Plumbing,Austin,,Renée\r\nHas One,Dallas,,\r\n".encode(encoding))
+    out = json.loads(run(ctx, file="mine.csv")["content"][0]["text"])
+    [listed] = asyncio.run(artifacts.db_list_artifacts("chat-1"))  # one list, not the file's and another with the emails
+    payload = saved(listed["path"])
+    assert (out["found"], out["left"], listed["id"], listed["title"]) == (1, 0, out["artifact_id"], "mine.csv")
+    assert payload["rows"][0]["company_name"] == "Acme Plumbing" and payload["rows"][0]["owner"] == "Renée" and payload["rows"][0]["email"] == "info@acmeplumbing.com"
+    assert ctx.emit.await_count == 1  # shown once, with its emails
+
+
+@pytest.mark.parametrize("name, text, said", [
+    ("people.csv", "Name of person,Town\nAna,Austin\n", "no column company"), ("/etc/hosts", None, "outside the directories"), ("gone.csv", None, "No such file"),
+])
+def test_a_file_it_cannot_use_is_an_error_that_says_why(ctx, web, tmp_path, name, text, said):
+    ctx.chat_dir = ctx.working_directory = ctx.file_location = str(tmp_path)
+    if text:
+        (tmp_path / name).write_text(text)
+    out = run(ctx, file=name)
+    assert out["is_error"] is True and said in out["content"][0]["text"] and web.calls == []
 
 
 def test_an_edit_the_user_makes_during_the_look_up_is_kept(ctx, web, monkeypatch):

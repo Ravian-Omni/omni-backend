@@ -101,10 +101,10 @@ CARDS: dict[str, dict[str, str]] = {
         "needs": "A lead_list, or companies the user named; otherwise plan lead_finder before it.",
     },
     "contact_enricher": {
-        "does": "Reveals masked Data Axle records in full: names, emails, phones, websites, revenue. Costs 1 credit per record, and the user approves the spend first. Company details (business phone, website, address, revenue) come from a lead_list; people's names, titles and emails from a buyer_map. An email Data Axle does not have is looked up on the company's own website, for no credits; still, an email address is not guaranteed. It only reveals records that lead_finder or buyer_finder already found; it never finds people or companies itself.",
+        "does": "Reveals masked Data Axle records in full: names, emails, phones, websites, revenue. Costs 1 credit per record, and the user approves the spend first. Company details (business phone, website, address, revenue) come from a lead_list; people's names, titles and emails from a buyer_map. An email Data Axle does not have is looked up on the company's own website, for no credits; still, an email address is not guaranteed. It also does that look-up alone, for no credits, for any companies the user gives: an attached CSV, a saved list or just their names. It only reveals records that lead_finder or buyer_finder already found; it never finds people or companies itself.",
         "call_when": "The request asks for emails, phone numbers or full names, or messages will be sent or drafted to people (outreach).",
         "not_when": "Masked previews are enough: counts, lists to review, maps, market sizing, or a campaign that is built or written but not sent (it uses placeholders until sending).",
-        "needs": "A lead_list or buyer_map with the records to reveal.",
+        "needs": "A lead_list or buyer_map with the records to reveal; for emails from the companies' websites alone, any companies the user gives.",
     },
     "ml_engineer": {
         "does": "The Data Analyst. Reads files the user attached (CSV, Excel, JSON, parquet) or an artifact's data, and returns analysis, tables, charts, segments and scored lists. Trains lead-scoring, lookalike and segmentation models. Runs Python itself.",
@@ -119,7 +119,7 @@ CARDS: dict[str, dict[str, str]] = {
     "web_surfer": {
         "does": "Browses live websites in a headless browser (Obscura): opens pages, follows links, clicks, scrolls, uses a site's search and filters, and reads what JavaScript renders. Saves the facts found, each with its URL. Asks the user before submitting anything on a site.",
         "call_when": "The answer is on websites and needs browsing: named sites or URLs to read, several pages to follow, a site search or filter to use, or details to collect from many pages.",
-        "not_when": "Companies or people from Data Axle (lead_finder, buyer_finder), or a quick fact one web search answers.",
+        "not_when": "Companies or people from Data Axle (lead_finder, buyer_finder), the email addresses of companies (contact_enricher), or a quick fact one web search answers.",
         "needs": "The Obscura browser running (Settings, Connections).",
     },
     "campaign_strategizer": {
@@ -216,7 +216,7 @@ ABILITIES: dict[str, list[str]] = {
         "salesgenie_business_enrichment (2 credits a record with an email, 1 without): up to 100 records in one call, each with name, street, suite, city, state, postal_code, country_code, phone, contact_first_name, contact_last_name; returns the full profiles with the email when Data Axle has one.",
         "salesgenie_fetch_available_credits (free): returns the credit balance.",
         "save_artifact kind enriched_contacts: every field returned, in the input's row order; returns the artifact id.",
-        "find_contacts_on_web (no credits): takes a saved list's id; fills in the missing emails that the companies' own websites print, in the same list.",
+        "find_contacts_on_web (no credits): takes a saved list's id or an attached CSV; fills in the missing emails that the companies' own websites print; returns the id of the list with them.",
     ],
     "ml_engineer": [
         "run_python: pandas, numpy, scikit-learn, statsmodels and matplotlib on a file path or an artifact's rows; returns tables, numbers and saved files.",

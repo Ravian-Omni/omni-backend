@@ -201,7 +201,7 @@ def build(ctx: ToolContext):
 
     @tool(
         "save_artifact",
-        "Save a list or table as a named artifact other personas and the user can see. "
+        "Save a list or table as a named artifact other personas and the user can see; the user can download it as CSV or Excel from its card. "
         f"kind is one of {', '.join(KINDS)}. rows is a list of objects with the same keys. "
         "Returns the artifact id to refer to it later.",
         {

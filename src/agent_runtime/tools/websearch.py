@@ -51,6 +51,8 @@ async def search(query: str, allowed_domains: list[str] | None = None, blocked_d
     if allowed_domains and blocked_domains:
         raise SearchError("Pass allowed_domains or blocked_domains, not both.")
     tool = {"type": "web_search_20260318", "name": "web_search", "max_uses": max_searches}
+    if max_searches == 1:
+        tool["allowed_callers"] = ["direct"]  # else Claude searches from code it writes, and one slip in that code uses up the only search
     if allowed_domains:
         tool["allowed_domains"] = allowed_domains
     if blocked_domains:

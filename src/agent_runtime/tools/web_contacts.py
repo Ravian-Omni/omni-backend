@@ -7,11 +7,15 @@ One call works through a whole saved list in code, so no agent reads pages row b
   company's name. None is ever made up from a name pattern;
 - it is the contact's own only when it fits their name. Otherwise the row gets the company's general inbox, and the lead gate
   decides whether that may be written to (leads.last_resorts);
-- a website found by a search is the company's only when it prints the company's phone number, or its name and city;
+- a website found by a search is the company's only when it prints the company's phone number, or its name and city (its city
+  alone when both searches name it);
 - what a page says never reaches the agent: only the address, where it is printed, and how the look-up went.
 """
 
 import asyncio
+import csv
+import io
+import os
 import re
 import unicodedata
 from typing import Any
@@ -24,6 +28,7 @@ from src.agent_runtime.site import _domain
 from src.agent_runtime.tools import artifacts, websearch
 from src.agent_runtime.tools.artifacts import _error, _text
 from src.agent_runtime.tools.context import ToolContext
+from src.agent_runtime.tools.files import _resolve
 from src.database import note_source_emails
 from src.mcp_client.client import auth_headers
 from src.mcp_client.config import in_mode, is_enabled
@@ -116,14 +121,15 @@ def _carries(domain: str, company: str) -> bool:
     return bool(label) and len(left) <= 0.4 * len(label)
 
 
-def _proves(text: str, row: dict[str, Any]) -> bool:
-    """Whether a site is this company's: it prints the company's phone number, or its name and city."""
+def _proves(text: str, row: dict[str, Any], agreed: bool = False) -> bool:
+    """Whether a site is this company's: it prints the company's phone number, or its name and city. When both searches name
+    the site (agreed), the city is enough: many sites print a shorter name than the list has."""
     phone = re.sub(r"\D", "", _phone(row))[-10:]
     if len(phone) == 10 and phone in re.sub(r"\D", "", text):
         return True
     said = f" {' '.join(_words(text))} "
     name, city = _words(_company(row)), _words(_place(row)[0])
-    return bool(name and city) and f" {' '.join(name)} " in said and f" {' '.join(city)} " in said
+    return bool(name and city) and (agreed or f" {' '.join(name)} " in said) and f" {' '.join(city)} " in said
 
 
 def _fits(local: str, first: str, last: str) -> bool:
@@ -139,7 +145,7 @@ def _addresses(pages: dict[str, str], site: str, company: str) -> dict[str, str]
     out: dict[str, str] = {}
     for url, text in pages.items():
         for email in leads.EMAIL.findall(unquote(text)):  # a link may read mailto:%20info@acme.com, and italics _info@acme.com_
-            email = email.lower().lstrip("._%+-")
+            email = re.sub(r"(@.+\.[a-z]{2,})[A-Z][^.]*$", r"\1", email).lower().lstrip("._%+-")  # the next word may stick to it: info@acme.comAustin
             domain = email.rsplit("@", 1)[1]
             if domain == site or (_carries(domain, company) and domain not in leads.FREE_MAIL and not _listing(domain)):
                 out.setdefault(email, url)
@@ -240,14 +246,13 @@ class _LookUp:
         site, name = _site(row), _company(row)
         if site and ((pages := await self.read(site, name, people)) or not name):
             return site, pages
-        tried = {site}
+        read: dict[str, dict[str, str]] = {site: {}}
         for source in (self.search, self.ask):
             for candidate in await source(row):
-                if candidate not in tried:
-                    tried.add(candidate)
-                    pages = await self.read(candidate, name, people)
-                    if _proves(" ".join(pages.values()), row):
-                        return candidate, pages
+                agreed = candidate in read  # the web search names a site Keenable found too
+                pages = read[candidate] = read[candidate] if agreed else await self.read(candidate, name, people)
+                if _proves(" ".join(pages.values()), row, agreed):
+                    return candidate, pages
         return site, {}
 
     async def company(self, rows: list[dict[str, Any]]) -> dict[Any, dict[str, str]]:
@@ -280,6 +285,18 @@ async def look_up(rows: list[dict[str, Any]]) -> tuple[dict[Any, dict[str, str]]
     return found, [f"{service}: {why}" for service, why in web.stopped.items()]
 
 
+def _csv_rows(path: str) -> list[dict[str, Any]]:
+    """The rows of a CSV file, its headers in our spelling (Company Name: company_name)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("cp1252", "replace")  # as Excel on Windows saves it
+    return [{re.sub(r"\W+", "_", k.lower()).strip("_"): v.strip() for k, v in row.items() if k and v}
+            for row in csv.DictReader(io.StringIO(text, newline=""))]
+
+
 def build(ctx: ToolContext):
     if not offered(ctx.persona):
         return []
@@ -289,13 +306,15 @@ def build(ctx: ToolContext):
         "find_contacts_on_web",
         "Find the missing email addresses of a saved list on the companies' own websites, through Keenable and web search. It "
         "costs no Data Axle credits and needs no approval. Give it a saved list's id (enriched_contacts, lead_list, buyer_map or "
-        "any list whose rows have a website, or a company name with its city or phone): it works through every row without an email itself, up to "
+        "any list whose rows have a website, or a company name with its city or phone), or the path of such a list as a CSV file "
+        "the user attached, which it reads itself: do not type its rows out. It works through every row without an email itself, up to "
         f"{MAX_COMPANIES} companies a call and a few seconds each, and saves what it finds, in the same list for enriched_contacts "
-        "and as a new enriched_contacts list for any other. A contact gets their own address when the site prints one that fits "
-        "their name, else the company's general inbox; nothing is guessed. `web_lookup` on each row says how it went, and "
-        "DAXAGENT marks which rows are leads. A company whose name Data Axle masks cannot be looked up: it has to be revealed "
+        "and as a new enriched_contacts list for any other; `artifact_id` in its answer is the list to go on with. A contact gets their own address when the site prints one that fits "
+        "their name, else the company's general inbox; nothing is guessed. `web_lookup` on each row says how it went and "
+        "`how` counts them: give the user these counts. DAXAGENT marks which rows are leads. A company whose name Data Axle masks cannot be looked up: it has to be revealed "
         "first. Call it once per list, and again only while `left` is above 0 and there are no `problems`.",
-        {"type": "object", "properties": {"artifact_id": {"type": "string", "description": "The saved list's id"}}, "required": ["artifact_id"]},
+        {"type": "object", "properties": {"artifact_id": {"type": "string", "description": "The saved list's id"},
+                                          "file": {"type": "string", "description": "Instead of artifact_id: the path of a CSV file (save an Excel file as CSV first)"}}},
     )
     async def find_contacts_on_web(args: dict) -> dict:
         def missing(rows: list[dict]) -> list[dict]:
@@ -304,10 +323,16 @@ def build(ctx: ToolContext):
             return [r for r in rows if not r.get("web_lookup") and (not (email := leads.email_of(r)) or "*" in email)]
 
         try:
-            payload, _ = await artifacts.find(ctx, str(args.get("artifact_id") or ""))
+            list_id = str(args.get("artifact_id") or "")
+            if args.get("file"):
+                rows, name = _csv_rows(_resolve(ctx, args["file"])), os.path.basename(args["file"])
+                if not any(_company(r) or _site(r) for r in rows):
+                    return _error(f"{name} has no column company, company_name, business_name or website that is filled; its columns: {', '.join(rows[0]) if rows else 'none'}")
+                list_id = (await artifacts.write(ctx, "enriched_contacts", name, rows, source=f"{name}, emails from the companies' websites", announce=False))["id"]
+            payload, _ = await artifacts.find(ctx, list_id)
             found, problems = await look_up(missing(payload["rows"]))
             payload, origin = await artifacts.find(ctx, payload["id"])  # again: the user may have edited the list meanwhile
-        except FileNotFoundError as e:
+        except (FileNotFoundError, ValueError, csv.Error) as e:  # no such list or file, one outside the chat's folders, or not a CSV
             return _error(str(e))
         left = len([r for r in missing(payload["rows"]) if r["_id"] not in found])
         if not any(u.get("web_lookup") for u in found.values()):
