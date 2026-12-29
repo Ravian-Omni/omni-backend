@@ -1,10 +1,11 @@
 """Replies handed to a person by the Inbox Agent: list them, claim or reassign them, edit and send the answer; and every
-other reply, which DAX settled itself (the Replies page).
+other reply, which DAX settled itself (the campaign page, Replies).
 
 Send is the owner's own click, so it is the approval: the answer goes out as a reply in the contact's
 Gmail thread (or a new email when there is no thread), exactly as the owner left it.
 """
 
+from collections import Counter
 from datetime import date
 from typing import Literal
 
@@ -46,17 +47,17 @@ async def handoffs(status: str | None = "active", chat_id: str | None = None, us
 
 
 @router.get("/replies")
-async def replies(user_id: str = "local_user") -> dict:
-    """Every reply to the user's campaigns, the latest first, with who wrote and which campaign they answered."""
+async def replies(chat_id: str, plan_id: str, user_id: str = "local_user") -> dict:
+    """Every reply to a campaign, the latest first, with who wrote."""
     from src.agent_runtime import hubspot, results, watcher
 
-    return {"replies": await results.replies(user_id), "last_check": watcher.state(user_id)["last_sweep"], "hubspot_error": await hubspot.last_error(user_id)}
+    return {"replies": await results.replies(user_id, chat_id, plan_id), "last_check": watcher.state(user_id)["last_sweep"], "hubspot_error": await hubspot.last_error(user_id)}
 
 
 @router.get("/waiting")
 async def waiting(user_id: str = "local_user") -> dict:
-    """How many replies wait for an answer (the number in the sidebar)."""
-    return {"count": sum(h["route"] != "bounce" for h in await list_handoffs(user_id, "active"))}
+    """How many replies wait for an answer in each chat (the number on the chat in the sidebar)."""
+    return {"chats": Counter(h["chat_id"] for h in await list_handoffs(user_id, "active") if h["route"] != "bounce")}
 
 
 @router.post("/jev/read")

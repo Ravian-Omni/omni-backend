@@ -192,7 +192,7 @@ async def settle_bounces(ctx, plan_id: str, bounces: list[dict[str, Any]]) -> li
 async def record_reply(ctx, plan_id: str, to: str, intent: str, route: str = "", summary: str = "", message_id: str = "",
                        text: str = "", subject: str = "", thread_id: str = "", read: dict | None = None) -> dict[str, Any]:
     """Log a reply: it holds further follow-ups, except an out-of-office; not_now gets its snooze date. A reply settled
-    here (unsubscribe, not now, out of office) is kept for the Replies page with nothing to do, comes back when its snooze
+    here (unsubscribe, not now, out of office) is kept for the campaign page (Replies) with nothing to do, comes back when its snooze
     date does (inbox.wake), and is also pushed to Brain_Hands, keyed on its Gmail message."""
     auto = intent == "out_of_office" or route == "auto_reply"
     row = {"to": to.lower(), "status": "auto_reply" if auto else "replied", "intent": intent, "route": route,

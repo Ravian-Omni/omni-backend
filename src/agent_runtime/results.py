@@ -1,5 +1,5 @@
-"""What came of the user's campaigns: each one person by person (campaign page, Results), all of them in a list (Campaigns),
-and every reply (Replies).
+"""What came of a campaign: where it stands (its card in the chat), person by person (campaign page, Results) and its replies
+(campaign page, Replies). A campaign lives in the chat it was made in; there is no list of all of them.
 
 Nothing is stored here: it is read from the send logs, the clicks on tracked links, the replies (handoffs) and the schedule's own
 plan of what goes out next. A mailbox cannot tell what became of an email, so delivered and opened are known only for the ones
@@ -12,7 +12,7 @@ from typing import Any
 from src.agent_runtime import creatives, leads, schedule, watcher
 from src.agent_runtime.delivery import RANK
 from src.agent_runtime.tools import artifacts, campaign
-from src.database import clicks_of, find_artifacts, list_conversations, list_handoffs, list_schedules
+from src.database import clicks_of, get_schedule, list_handoffs
 
 FAR = ("delivered", "opened", "clicked")  # how far an email got, each including the ones after it
 
@@ -115,43 +115,30 @@ async def of_campaign(user_id: str, chat_id: str, plan_id: str) -> dict[str, Any
             "tracked": any(s["service"] == "resend" for p in written for s in p["steps"].values()), "steps": steps, "people": [p for _, p in shown]}
 
 
-async def campaigns(user_id: str) -> list[dict[str, Any]]:
-    """Every campaign of the user's with where it stands, the one with the latest news first."""
-    records = {r["id"]: r for r in reversed(await find_artifacts(user_id, "", "", 20_000))}
-    schedules = {s["plan_id"]: s for s in await list_schedules(user_id=user_id)}
-    chats = {c["chat_id"]: c["title"] or "" for c in await list_conversations(user_id)}
-    waiting: dict[str, int] = defaultdict(int)
-    for h in await list_handoffs(user_id, "active"):
-        waiting[h["plan_id"]] += h["route"] != "bounce"
-    log: dict[str, dict[str, set]] = defaultdict(lambda: defaultdict(set))
-    last: dict[str, str] = {}
-    for r in (r for rec in records.values() if rec["kind"] == "send_log" for r in leads._rows(rec["path"])):
-        if (plan_id := r.get("plan_id")) and r.get("status") in ("sent", "replied", "bounced") and r.get("intent") != "unsubscribe":
-            log[plan_id][r["status"]].add(str(r.get("to") or "").lower())
-            last[plan_id] = max(last.get(plan_id, ""), str(r.get("at") or ""))
-    out = []
-    for rec in (r for r in records.values() if r["kind"] == "campaign_plan"):
-        try:
-            _, plan = await artifacts.load_record(rec["chat_id"], rec["id"])
-        except FileNotFoundError:
-            continue
-        s, audience = schedules.get(rec["id"]), records.get((plan.get("meta") or {}).get("audience_artifact_id") or "")
-        rows, got = plan.get("rows") or [], log[rec["id"]]
-        out.append({"id": rec["id"], "chat_id": rec["chat_id"], "title": rec["title"], "from": chats.get(rec["chat_id"], ""), "created_at": rec["created_at"],
-                    "steps": len({(x.get("step") or 1) for x in rows}), "messages": len(rows), "approved": sum(x.get("status") == "approved" for x in rows),
-                    "people": audience["row_count"] if audience else None, "status": s["status"] if s else "by_hand" if got["sent"] else "draft", "note": s["note"] if s else "",
-                    **{name: len(got[name]) for name in ("sent", "replied", "bounced")}, "to_answer": waiting[rec["id"]],
-                    "last": max(rec["created_at"] or "", last.get(rec["id"], ""), s["approved_at"] if s else "")})
-    return sorted(out, key=lambda c: c["last"], reverse=True)
+async def standing(user_id: str, chat_id: str, plan_id: str) -> dict[str, Any]:
+    """Where a campaign stands, for its card in the chat, which says what to do next. status: draft until something went out or
+    was scheduled, by_hand when emails went out without a schedule. people: None while it has no contact list."""
+    record, plan = await artifacts.load_record(chat_id, plan_id)
+    ctx, s, rows = watcher.context(record, user_id), await get_schedule(plan_id), plan.get("rows") or []
+    try:
+        people = len((await artifacts.find(ctx, (plan.get("meta") or {}).get("audience_artifact_id") or ""))[0]["rows"])
+    except FileNotFoundError:
+        people = None
+    got = defaultdict(set)
+    for r in await campaign.log_rows(ctx, plan_id):
+        if r.get("plan_id") == plan_id and r.get("intent") != "unsubscribe":
+            got[r.get("status")].add(str(r["to"]).lower())
+    return {"status": s["status"] if s else "by_hand" if got["sent"] else "draft", "note": s["note"] if s else "",
+            "messages": len(rows), "approved": sum(x.get("status") == "approved" for x in rows), "people": people,
+            **{name: len(got[name]) for name in ("sent", "replied", "bounced")},
+            "to_answer": sum(h["plan_id"] == plan_id and h["route"] != "bounce" for h in await list_handoffs(user_id, "active", chat_id))}
 
 
-async def replies(user_id: str) -> list[dict[str, Any]]:
-    """Every reply, the latest first, with the person's name and company and the campaign's title."""
-    found, plans, out = await list_handoffs(user_id), {}, []
-    titles = {r["id"]: r["title"] for r in await find_artifacts(user_id, "", "campaign_plan", 5000)}
-    for h in found:
-        if h["plan_id"] not in plans:
-            plans[h["plan_id"]] = await people_of(user_id, h["chat_id"], h["plan_id"])
-        contact = plans[h["plan_id"]].get(h["read"].get("address") or h["contact"]) or {}
-        out.append({**h, "name": _name(contact), **{k: creatives.field(contact, k) for k in ("company", "title", "phone")}, "campaign": titles.get(h["plan_id"], "")})
+async def replies(user_id: str, chat_id: str, plan_id: str) -> list[dict[str, Any]]:
+    """Every reply to a campaign, the latest first, with the person's name and company."""
+    people, out = await people_of(user_id, chat_id, plan_id), []
+    for h in await list_handoffs(user_id, None, chat_id):
+        if h["plan_id"] == plan_id:
+            contact = people.get(h["read"].get("address") or h["contact"]) or {}
+            out.append({**h, "name": _name(contact), **{k: creatives.field(contact, k) for k in ("company", "title", "phone")}})
     return out

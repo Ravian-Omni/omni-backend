@@ -35,6 +35,10 @@ def run(w, days):
     asyncio.run(go())
 
 
+def stands(plan):
+    return asyncio.run(results.standing("u", "chat-1", plan))
+
+
 def seen(plan):
     return asyncio.run(results.of_campaign("u", "chat-1", plan))
 
@@ -62,8 +66,8 @@ def test_no_more_emails_please_counts_as_an_opt_out_everywhere_not_as_a_reply(wo
     start(plan, gap_minutes=1)
     run(world, 0.2)
     asyncio.run(campaign.record_reply(ctx(world), plan, "ben@bolt.com", "unsubscribe", "suppress", message_id="r1", text="Stop", thread_id="t-ben@bolt.com"))
-    got, (listed,) = seen(plan), asyncio.run(results.campaigns("u"))
-    assert (got["totals"].get("replied", 0), got["steps"][0]["replied"], listed["replied"]) == (0, 0, 0) and got["totals"]["unsubscribed"] == 1 and listed["sent"] == 2
+    got, card = seen(plan), stands(plan)
+    assert (got["totals"].get("replied", 0), got["steps"][0]["replied"], card["replied"]) == (0, 0, 0) and got["totals"]["unsubscribed"] == 1 and card["sent"] == 2
 
 
 def test_what_the_sending_service_and_the_links_tell_is_on_the_person(world):  # noqa: F811
@@ -87,16 +91,14 @@ def test_a_bounce_later_on_does_not_undo_what_was_delivered():
     assert results._far([{"event": "opened"}, {"event": "bounced"}]) == delivery.RANK["opened"]
 
 
-def test_the_list_has_every_campaign_with_where_it_stands(world):  # noqa: F811
-    first, second = put(world), put(world, people=[LOU], plan="plan0002", chat="chat-2")
+def test_the_card_in_the_chat_knows_where_the_campaign_stands(world):  # noqa: F811
+    first = put(world)
+    assert stands(first) | {"status": "draft", "people": 2, "messages": 2, "sent": 0, "to_answer": 0} == stands(first)
     start(first)
     run(world, 0.1)
     asyncio.run(save_handoff({"id": "h1", "user_id": "u", "chat_id": "chat-1", "plan_id": first, "contact": "ana@acme.com", "route": "answer", "reply": "Price?"}))
     asyncio.run(save_handoff({"id": "h2", "user_id": "u", "chat_id": "chat-1", "plan_id": first, "contact": "mailer-daemon@x", "route": "bounce", "reply": "x"}))
-    a, b = asyncio.run(results.campaigns("u"))
-    assert (a["id"], a["status"], a["people"], a["steps"], a["sent"], a["to_answer"]) == (first, "active", 2, 2, 2, 1)
-    assert (b["id"], b["status"], b["sent"]) == (second, "draft", 0)
-    assert asyncio.run(results.campaigns("someone else")) == []
+    assert stands(first) | {"status": "active", "approved": 2, "sent": 2, "to_answer": 1} == stands(first)  # a bounce is nothing to answer
 
 
 # ---- Replies
@@ -112,10 +114,10 @@ def test_a_reply_settled_alone_is_kept_and_an_away_note_never_hides_a_question(w
         kept = await get_handoff("h1")
         await campaign.record_reply(c, plan, "ben@bolt.com", "unsubscribe", "suppress", message_id="r2", text="Stop", thread_id="t2")
         await campaign.record_reply(c, plan, "ben@bolt.com", "question", "answer", message_id="r3", text="Wait, how much?", thread_id="t9")  # a person's: the watcher hands it over
-        return kept, await results.replies("u"), await list_handoffs("u", "active")
+        return kept, await results.replies("u", "chat-1", plan), await list_handoffs("u", "active")
     kept, every, active = asyncio.run(scenario())
     assert (kept["reply"], kept["status"]) == ("Price?", "open")
-    assert [(r["name"], r["company"], r["campaign"], r["route"], r["status"], r["reply"]) for r in every if r["contact"] == "ben@bolt.com"] == [("Ben Cole", "Bolt", "Spring", "suppress", "done", "Stop")]
+    assert [(r["name"], r["company"], r["route"], r["status"], r["reply"]) for r in every if r["contact"] == "ben@bolt.com"] == [("Ben Cole", "Bolt", "suppress", "done", "Stop")]
     assert [h["id"] for h in active] == ["h1"]
 
 
@@ -182,17 +184,18 @@ def test_the_page_puts_a_reply_away_drafts_and_sends_and_another_user_cannot(wor
     monkeypatch.setattr(watcher.llm, "complete", complete)
     asyncio.run(save_handoff({"id": "h1", "user_id": "u", "chat_id": "chat-1", "plan_id": plan, "contact": "ana@acme.com", "thread_id": "t1", "route": "handoff", "reply": "Later", "read": {"intent": "other"}}))
     mine = {"params": {"user_id": "u"}}
-    assert client.get("/handoffs/waiting", **mine).json() == {"count": 1}
+    assert client.get("/handoffs/waiting", **mine).json() == {"chats": {"chat-1": 1}}
     away = client.patch("/handoffs/h1", **mine, json={"snooze_until": "2027-02-01"}).json()
     assert (away["route"], away["status"], away["read"]) == ("snooze", "done", {"intent": "other", "snooze_until": "2027-02-01"})
-    assert client.get("/handoffs/waiting", **mine).json() == {"count": 0}
+    assert client.get("/handoffs/waiting", **mine).json() == {"chats": {}}
     assert client.patch("/handoffs/h1", **mine, json={"status": "open"}).json()["route"] == "check_in"
     assert client.post("/handoffs/h1/draft", **mine).json()["draft"] == "Hi Ana, is now better?" and "asked to wait" in asked[0] and "1 Main St" in asked[0] and "Their name: Ana" in asked[0]
     other = {"params": {"user_id": "v"}}
+    kept = lambda user: client.get("/handoffs/replies", params={"user_id": user, "chat_id": "chat-1", "plan_id": plan}).json()["replies"]  # noqa: E731
     for r in (client.get("/handoffs/h1", **other), client.patch("/handoffs/h1", **other, json={"status": "done"}), client.post("/handoffs/h1/draft", **other),
-              client.post("/handoffs/h1/send", **other, json={"body": "x"}), client.get(f"/campaigns/chat-1/{plan}/results", **other)):
+              client.post("/handoffs/h1/send", **other, json={"body": "x"}), client.get(f"/campaigns/chat-1/{plan}/results", **other), client.get(f"/campaigns/chat-1/{plan}/standing", **other)):
         assert r.status_code == 404
-    assert client.get("/handoffs/replies", **other).json()["replies"] == [] and len(client.get("/handoffs/replies", **mine).json()["replies"]) == 1
+    assert kept("v") == [] and len(kept("u")) == 1
     asyncio.run(suppress_email("u", "ana@acme.com", "unsubscribe"))
     assert client.post("/handoffs/h1/send", **mine, json={"body": "Hi"}).status_code == 409 and world.gmail == []
     assert client.get(f"/campaigns/chat-1/{plan}/results", **mine).json()["totals"]["people"] == 2
@@ -240,6 +243,6 @@ def test_what_hubspot_refused_is_said_and_the_reply_is_kept(world, monkeypatch):
         await prefs.put("u", "inbox", {"hubspot": True})
         row = await campaign.record_reply(ctx(world), plan, "ana@acme.com", "unsubscribe", "suppress", message_id="r1", text="Stop")
         await asyncio.gather(*hubspot._tasks)
-        return row, await hubspot.last_error("u"), await results.replies("u")
+        return row, await hubspot.last_error("u"), await results.replies("u", "chat-1", plan)
     row, error, kept = asyncio.run(scenario())
     assert row["status"] == "replied" and "scopes" in error and len(kept) == 1

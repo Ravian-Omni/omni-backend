@@ -33,12 +33,6 @@ async def _plan_and_audience(chat_id: str, plan_id: str) -> tuple[dict[str, Any]
     return plan, audience.get("rows", [])
 
 
-@router.get("")
-async def my_campaigns(user_id: str = "local_user") -> dict:
-    """Every campaign of the user's, from all their chats and tasks: where it stands and what came of it, the latest first."""
-    return {"campaigns": await results.campaigns(user_id)}
-
-
 class CreativeLink(BaseModel):
     url: str = Field("", max_length=2000, description="A public link to the creative ('' to clear)")
 
@@ -247,6 +241,16 @@ async def change_schedule(chat_id: str, plan_id: str, action: Literal["pause", "
         except ValueError as e:
             raise HTTPException(status_code=409, detail=str(e))
     return await _shown(user_id, chat_id, plan_id)
+
+
+@router.get("/{chat_id}/{plan_id}/standing")
+async def standing(chat_id: str, plan_id: str, user_id: str = "local_user") -> dict:
+    """Where the campaign stands, for its card in the chat."""
+    await _plan_of(user_id, chat_id, plan_id)
+    try:
+        return await results.standing(user_id, chat_id, plan_id)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 
 @router.get("/{chat_id}/{plan_id}/results")

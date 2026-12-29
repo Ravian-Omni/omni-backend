@@ -1,7 +1,7 @@
 """Replies in the user's HubSpot: each one is a note on the person's contact record (Settings, Team & Inbox; off until switched on).
 
 Someone HubSpot does not know is added only when a person has to answer them, never for an unsubscribe or an out-of-office.
-It runs in the background and never holds up a reply; what went wrong last is shown on the Replies page.
+It runs in the background and never holds up a reply; what went wrong last is shown on the campaign page, Replies.
 """
 
 import asyncio
