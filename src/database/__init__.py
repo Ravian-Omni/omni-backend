@@ -1096,7 +1096,7 @@ async def chat_collection(chat_id: str) -> str | None:
 
 async def save_handoff(h: dict, keep_open: bool = False) -> dict:
     """Open a handoff, or reopen the thread's existing one with the new reply (it keeps its id). status "done" keeps a reply
-    nobody has to answer, for the campaign page (Replies); keep_open: it does not take the place of one still waiting for an answer."""
+    nobody has to answer, for the campaign page (Results); keep_open: it does not take the place of one still waiting for an answer."""
     db = await get_db()
     now, status = dt.now_iso(), h.get("status") or "open"
     await db.execute(

@@ -1,10 +1,11 @@
-"""What came of a campaign: each person's steps, answer and next message, the list of campaigns, every reply in one place, people
+"""What came of a campaign: each person's steps, answer and next message, where it stands, people
 who come back after "not now", and replies copied to HubSpot. Every service is a stand-in (the `world` of test_schedule)."""
 
 import asyncio
 import json
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
@@ -98,7 +99,10 @@ def test_the_card_in_the_chat_knows_where_the_campaign_stands(world):  # noqa: F
     run(world, 0.1)
     asyncio.run(save_handoff({"id": "h1", "user_id": "u", "chat_id": "chat-1", "plan_id": first, "contact": "ana@acme.com", "route": "answer", "reply": "Price?"}))
     asyncio.run(save_handoff({"id": "h2", "user_id": "u", "chat_id": "chat-1", "plan_id": first, "contact": "mailer-daemon@x", "route": "bounce", "reply": "x"}))
-    assert stands(first) | {"status": "active", "approved": 2, "sent": 2, "to_answer": 1} == stands(first)  # a bounce is nothing to answer
+    assert stands(first) | {"status": "active", "approved": 2, "sent": 2, "to_answer": 1, "answer_first": "h1"} == stands(first)  # a bounce is nothing to answer
+    asyncio.run(save_handoff({"id": "h3", "user_id": "u", "chat_id": "chat-1", "plan_id": first, "contact": "ben@bolt.com", "route": "propose_meeting", "reply": "Call me"}))
+    assert stands(first) | {"to_answer": 2, "answer_first": "h3"} == stands(first)  # who wants to talk goes first
+    assert {p["to"]: p["reply"]["text"] for p in seen(first)["people"] if p["reply"] and p["reply"]["open"]} == {"ana@acme.com": "Price?", "ben@bolt.com": "Call me"}
 
 
 # ---- Replies
@@ -114,10 +118,11 @@ def test_a_reply_settled_alone_is_kept_and_an_away_note_never_hides_a_question(w
         kept = await get_handoff("h1")
         await campaign.record_reply(c, plan, "ben@bolt.com", "unsubscribe", "suppress", message_id="r2", text="Stop", thread_id="t2")
         await campaign.record_reply(c, plan, "ben@bolt.com", "question", "answer", message_id="r3", text="Wait, how much?", thread_id="t9")  # a person's: the watcher hands it over
-        return kept, await results.replies("u", "chat-1", plan), await list_handoffs("u", "active")
-    kept, every, active = asyncio.run(scenario())
+        return kept, await list_handoffs("u", "active")
+    kept, active = asyncio.run(scenario())
     assert (kept["reply"], kept["status"]) == ("Price?", "open")
-    assert [(r["name"], r["company"], r["route"], r["status"], r["reply"]) for r in every if r["contact"] == "ben@bolt.com"] == [("Ben Cole", "Bolt", "suppress", "done", "Stop")]
+    said = {p["name"]: (p["reply"]["text"], p["reply"]["open"]) for p in seen(plan)["people"] if p["reply"]}
+    assert said == {"Ana Diaz": ("Price?", True), "Ben Cole": ("Stop", False)}
     assert [h["id"] for h in active] == ["h1"]
 
 
@@ -148,11 +153,15 @@ def test_a_reply_found_by_the_watcher_and_the_scheduler_at_once_is_told_once(wor
 
 
 def test_not_now_comes_back_on_its_day_and_someone_who_opted_out_does_not(world, monkeypatch):  # noqa: F811
-    plan, told = put(world), []
+    plan, told, cards = put(world), [], []
 
     async def notify(user_id, handoff, owner, team):
         told.append(handoff["contact"])
+
+    async def post(chat_id, content, task_id=None):
+        cards.append((chat_id, content["handoff"]["contact"], content["handoff"]["route"]))
     monkeypatch.setattr(inbox, "notify", notify)
+    monkeypatch.setattr(inbox, "post", post)
 
     async def scenario():
         for to in ("ana@acme.com", "ben@bolt.com"):
@@ -163,7 +172,7 @@ def test_not_now_comes_back_on_its_day_and_someone_who_opted_out_does_not(world,
         world.now += timedelta(days=1)
         return early, await inbox.wake(), await inbox.wake(), await list_handoffs("u", "active")
     early, back, again, active = asyncio.run(scenario())
-    assert early == [] and again == [] and told == ["ana@acme.com"]
+    assert early == [] and again == [] and told == ["ana@acme.com"] and cards == [("chat-1", "ana@acme.com", "check_in")]  # DAX put it away: only now it has a card
     assert [(h["contact"], h["route"], "snooze_until" in h["read"]) for h in back] == [("ana@acme.com", "check_in", False)] and [h["contact"] for h in active] == ["ana@acme.com"]
 
 
@@ -191,11 +200,12 @@ def test_the_page_puts_a_reply_away_drafts_and_sends_and_another_user_cannot(wor
     assert client.patch("/handoffs/h1", **mine, json={"status": "open"}).json()["route"] == "check_in"
     assert client.post("/handoffs/h1/draft", **mine).json()["draft"] == "Hi Ana, is now better?" and "asked to wait" in asked[0] and "1 Main St" in asked[0] and "Their name: Ana" in asked[0]
     other = {"params": {"user_id": "v"}}
-    kept = lambda user: client.get("/handoffs/replies", params={"user_id": user, "chat_id": "chat-1", "plan_id": plan}).json()["replies"]  # noqa: E731
-    for r in (client.get("/handoffs/h1", **other), client.patch("/handoffs/h1", **other, json={"status": "done"}), client.post("/handoffs/h1/draft", **other),
+    for r in (client.get("/handoffs/h1", **other), client.patch("/handoffs/h1", **other, json={"status": "done"}), client.post("/handoffs/h1/draft", **other), client.post("/handoffs/h1/card", **other),
               client.post("/handoffs/h1/send", **other, json={"body": "x"}), client.get(f"/campaigns/chat-1/{plan}/results", **other), client.get(f"/campaigns/chat-1/{plan}/standing", **other)):
         assert r.status_code == 404
-    assert kept("v") == [] and len(kept("u")) == 1
+    posted = AsyncMock()
+    monkeypatch.setattr(inbox, "post", posted)
+    assert client.post("/handoffs/h1/card", **mine).json()["id"] == "h1" and posted.await_args.args[0] == "chat-1" and posted.await_args.args[1]["type"] == "handoff"
     asyncio.run(suppress_email("u", "ana@acme.com", "unsubscribe"))
     assert client.post("/handoffs/h1/send", **mine, json={"body": "Hi"}).status_code == 409 and world.gmail == []
     assert client.get(f"/campaigns/chat-1/{plan}/results", **mine).json()["totals"]["people"] == 2
@@ -243,6 +253,27 @@ def test_what_hubspot_refused_is_said_and_the_reply_is_kept(world, monkeypatch):
         await prefs.put("u", "inbox", {"hubspot": True})
         row = await campaign.record_reply(ctx(world), plan, "ana@acme.com", "unsubscribe", "suppress", message_id="r1", text="Stop")
         await asyncio.gather(*hubspot._tasks)
-        return row, await hubspot.last_error("u"), await results.replies("u", "chat-1", plan)
-    row, error, kept = asyncio.run(scenario())
-    assert row["status"] == "replied" and "scopes" in error and len(kept) == 1
+        return row
+    row, got = asyncio.run(scenario()), seen(plan)
+    assert row["status"] == "replied" and "scopes" in got["hubspot_error"] and got["totals"]["unsubscribed"] == 1
+
+
+# ---- The news of a reply
+
+
+@pytest.mark.parametrize("env, base", [({}, "http://localhost:5123"), ({"RAILWAY_PUBLIC_DOMAIN": "dax.up.railway.app"}, "https://dax.up.railway.app"),
+                                       ({"RAILWAY_PUBLIC_DOMAIN": "dax.up.railway.app", "DAXAGENT_PUBLIC_URL": "https://dax.example/"}, "https://dax.example")])
+def test_the_owner_is_told_with_a_link_to_the_reply_in_its_chat(monkeypatch, env, base):
+    told = []
+
+    async def gmail(user_id, slug, args):
+        told.append(args["body"])
+    monkeypatch.setattr("src.agent_runtime.tools.sales.gmail_call", gmail)
+    for k in ("RAILWAY_PUBLIC_DOMAIN", "DAXAGENT_PUBLIC_URL"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    for route in ("answer", "check_in"):
+        asyncio.run(inbox.notify("u", {"id": "handoff-1", "chat_id": "chat-1", "contact": "ana@acme.com", "route": route, "reply": "Price?"},
+                                 {"name": "Lee", "email": "lee@mine.com"}, {"notify_slack": False}))
+    assert len(told) == 2 and all(f"{base}/#/chat/chat-1?reply=handoff-1" in text for text in told)

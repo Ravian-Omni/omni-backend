@@ -1,5 +1,5 @@
-"""Replies handed to a person by the Inbox Agent: list them, claim or reassign them, edit and send the answer; and every
-other reply, which DAX settled itself (the campaign page, Replies).
+"""Replies handed to a person by the Inbox Agent: list them, claim or reassign them, edit and send the answer, each on its
+card in the chat of its campaign. A reply DAX settled itself gets a card there when the user wants to write after all.
 
 Send is the owner's own click, so it is the approval: the answer goes out as a reply in the contact's
 Gmail thread (or a new email when there is no thread), exactly as the owner left it.
@@ -44,14 +44,6 @@ class ReplyText(BaseModel):
 async def handoffs(status: str | None = "active", chat_id: str | None = None, user_id: str = "local_user") -> dict:
     """Newest first; status "active" (default) = open or claimed, "" = all."""
     return {"handoffs": await list_handoffs(user_id, status or None, chat_id)}
-
-
-@router.get("/replies")
-async def replies(chat_id: str, plan_id: str, user_id: str = "local_user") -> dict:
-    """Every reply to a campaign, the latest first, with who wrote."""
-    from src.agent_runtime import hubspot, results, watcher
-
-    return {"replies": await results.replies(user_id, chat_id, plan_id), "last_check": watcher.state(user_id)["last_sweep"], "hubspot_error": await hubspot.last_error(user_id)}
 
 
 @router.get("/waiting")
@@ -105,6 +97,16 @@ async def change_handoff(handoff_id: str, body: HandoffUpdate, user_id: str = ""
     # a reply put away and opened again is one to write to anew
     route = {"route": "check_in"} if body.status == "open" and h["route"] == "snooze" else {}
     return await update_handoff(handoff_id, **body.model_dump(exclude={"snooze_until"}), **route)
+
+
+@router.post("/{handoff_id}/card")
+async def show_card(handoff_id: str, user_id: str = "") -> dict:
+    """Put the reply's card in its chat, for one that has none there."""
+    from src.agent_runtime import inbox
+
+    h = await _own(handoff_id, user_id)
+    await inbox.post(h["chat_id"], {"type": "handoff", "handoff": h})
+    return h
 
 
 @router.post("/{handoff_id}/draft")

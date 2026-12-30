@@ -4,12 +4,15 @@ The Inbox Agent opens a handoff when Jev's route needs a person (handoff, propos
 the owner claims it, edits the drafted reply and sends it from the handoff card.
 """
 
+import os
 import uuid
 from datetime import date, datetime, timedelta
 
+from loguru import logger
+
 from src.agent_runtime import prefs
 from src.configs.datetime_utils import dt
-from src.database import due_snoozes, list_suppressed, save_handoff, update_handoff
+from src.database import chat_collection, due_snoozes, list_suppressed, save_handoff, update_chat_history, update_handoff
 
 WORK_HOURS = (9, 17)  # meeting times are offered on weekdays inside these hours, the user's local time
 
@@ -23,6 +26,28 @@ def owner_for(team: dict, email: str, row_owner: str = "") -> dict | None:
         if name and name.lower() in members:
             return members[name.lower()]
     return None
+
+
+def link(handoff: dict) -> str:
+    """The chat this reply is answered in, open at its card. On Railway the address is known; else the app runs on this computer."""
+    host = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
+    base = os.getenv("DAXAGENT_PUBLIC_URL", "").rstrip("/") or (f"https://{host}" if host else "http://localhost:5123")
+    return f"{base}/#/chat/{handoff['chat_id']}?reply={handoff['id']}"
+
+
+async def post(chat_id: str, content: dict, task_id: str | None = None) -> None:
+    """Put a card in a chat outside of a task: there after a reload, and at once when the chat is open."""
+    await update_chat_history(chat_id, {"role": "assistant", "name": "inbox_agent", "raw_message": content, "usage": {}, "task_id": task_id},
+                              await chat_collection(chat_id) or "omni")
+    try:
+        from src.dependencies import get_websocket_manager
+
+        await (await get_websocket_manager()).send_chat_message(
+            session_id=chat_id, source="inbox_agent",
+            content={"role": "assistant", "name": "inbox_agent", "content": content, "type": content["type"],
+                     "call_id": None, "capability_id": None, "task_id": task_id})
+    except Exception as e:
+        logger.debug(f"[inbox] chat {chat_id} not open: {e}")
 
 
 async def open_handoff(ctx, *, contact: str, route: str, reply: str, read: dict | None = None, plan_id: str = "",
@@ -53,7 +78,7 @@ async def remind(handoff: dict, until: date) -> dict:
 
 async def wake() -> list[dict]:
     """The people who said "not now", or whom the user put off, and whose day has come: each is a reply to answer again
-    (route check_in), and its owner is told. One who opted out meanwhile stays away."""
+    (route check_in), with its card in the chat, and its owner is told. One who opted out meanwhile stays away."""
     back = []
     for h in await due_snoozes(dt.now().date().isoformat()):
         read, gone = {k: v for k, v in h["read"].items() if k != "snooze_until"}, await list_suppressed(h["user_id"])
@@ -61,6 +86,7 @@ async def wake() -> list[dict]:
             await update_handoff(h["id"], read=read)
             continue
         back.append(await update_handoff(h["id"], route="check_in", status="open", draft="", read=read))
+        await post(h["chat_id"], {"type": "handoff", "handoff": back[-1]})  # one DAX put away by itself never had a card
         team = await prefs.get(h["user_id"], "team")
         await notify(h["user_id"], back[-1], owner_for(team, h["contact"], h["owner"]), team)
     return back
@@ -138,7 +164,7 @@ async def notify(user_id: str, handoff: dict, owner: dict | None, team: dict) ->
     again = handoff["route"] == "check_in"
     text = ((f"It is time to write to {handoff['contact']} again. They said:\n" if again else f"Reply from {handoff['contact']} needs you ({handoff['route'].replace('_', ' ')}).\n")
             + f"> {handoff['reply'][:400]}\n"
-            + ("Open DAXAGENT, Replies, to write to them." if again else "Open DAXAGENT to read it and send the drafted answer.") + ("" if owner else " Whoever takes it, claim it there."))
+            + f"{'Write to them' if again else 'Read it and answer'} here: {link(handoff)}" + ("" if owner else "\nWhoever takes it, claim it there."))
     slack_to = (owner or {}).get("slack") or ("" if owner else team.get("slack_channel", ""))
     emails = [owner["email"]] if owner and owner.get("email") else ([] if owner else [m["email"] for m in team.get("members", []) if m.get("email")])
     done = []

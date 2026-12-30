@@ -18,7 +18,7 @@ from loguru import logger
 from src.agent_runtime import crm, delivery, inbound, inbox, llm, prefs
 from src.agent_runtime.tools import artifacts, campaign
 from src.configs.datetime_utils import dt
-from src.database import chat_collection, chat_owner, list_artifacts_of_kind, update_chat_history, users_with_pref
+from src.database import chat_owner, list_artifacts_of_kind, users_with_pref
 
 TICK_SECONDS = 60  # how often it checks whether a sweep is due
 PERSON_ROUTES = ("handoff", "propose_meeting", "answer")
@@ -42,18 +42,7 @@ def context(record: dict, user_id: str) -> SimpleNamespace:
     import os
 
     async def emit(content: dict) -> None:  # a handoff card in that chat, live and after a reload
-        collection = await chat_collection(record["chat_id"]) or "omni"
-        await update_chat_history(record["chat_id"], {"role": "assistant", "name": "inbox_agent", "raw_message": content,
-                                                      "usage": {}, "task_id": record.get("task_id")}, collection)
-        try:
-            from src.dependencies import get_websocket_manager
-
-            await (await get_websocket_manager()).send_chat_message(
-                session_id=record["chat_id"], source="inbox_agent",
-                content={"role": "assistant", "name": "inbox_agent", "content": content, "type": content["type"],
-                         "call_id": None, "capability_id": None, "task_id": record.get("task_id")})
-        except Exception as e:
-            logger.debug(f"[watcher] chat {record['chat_id']} not open: {e}")
+        await inbox.post(record["chat_id"], content, record.get("task_id"))
 
     # data_sources: artifacts.write reads it; without it every record_reply from a sweep raised AttributeError
     return SimpleNamespace(chat_id=record["chat_id"], user_id=user_id, task_id=record.get("task_id"), persona="inbox_agent",
