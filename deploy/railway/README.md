@@ -2,6 +2,7 @@
 
 Copy these files to the folder that holds both `omni-backend` and `omni-frontend`, then run `railway up --service daxagent` from it.
 
+- Settings (Dockerfile build, health check, volume size): `.railway/railway.ts`. `railway up` does not read it. After a change run `npm ci --ignore-scripts` in `.railway` once, then `railway config plan` and `railway config apply` from the folder above it. Never apply a plan that destroys something: `daxagent-volume` holds all data.
 - Volume: mount one at `/data` (`DAXAGENT_DATA_DIR`). SQLite and every task folder live there, so keep one replica.
 - Variables: the model and app keys from `omni-backend/.env`, plus `DAXAGENT_AUTH=on` and a random `DAXAGENT_ADMIN_TOKEN`.
 - Clerk instead of local accounts: `DAXAGENT_AUTH=clerk` and `CLERK_PUBLISHABLE_KEY` (no secret key: the app checks Clerk's session tokens against the instance's published keys). Restrict sign-ups in the Clerk Dashboard, or anyone who signs up gets an account (with its own, empty workspace). Each person has their own chats and agents; there are no shared team workspaces (Clerk organizations are off). `DAXAGENT_OWNER` (a Clerk user id) takes over, at every start, whatever still belongs to `local_user`: data from before sign-in was per person, and chats the Teams and Slack bots start. A Clerk production instance needs a custom domain for Clerk's DNS records, so a `*.up.railway.app` domain can only run a development instance; with a production instance, add `https://clerk.<your-domain>` to `script-src` in `omni-frontend/index.html`.
